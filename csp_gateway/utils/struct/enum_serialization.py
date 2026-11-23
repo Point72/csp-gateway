@@ -12,6 +12,9 @@ from csp.typing import Numpy1DArray, NumpyNDArray
 from pydantic import GetPydanticSchema
 from pydantic_core import core_schema
 
+#: The serializer of an enum by its name. One object, so that it can be told from a struct type's own serializers.
+_enum_name = attrgetter("name")
+
 
 def _accept_name(value, *, names):
     return names.get(value, value) if isinstance(value, str) else value
@@ -73,7 +76,7 @@ def _schema(source, handler):
     return core_schema.union_schema(
         choices,
         serialization=core_schema.plain_serializer_function_ser_schema(
-            attrgetter("name"),
+            _enum_name,
             info_arg=False,
             when_used="json-unless-none",
             return_schema=core_schema.literal_schema(list(dict.fromkeys(member.name for member in members.values()))),
