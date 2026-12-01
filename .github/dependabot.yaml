@@ -17,12 +17,14 @@ updates:
       - "lang: python"
       - "part: dependencies"
 
-  - package-ecosystem: "npm"
-    directory: "/js"
+  - package-ecosystem: "cargo"
+    directories:
+      - "/"
+      - "/rust"
     schedule:
       interval: "monthly"
     cooldown:
       default-days: 7
     labels:
-      - "lang: javascript"
+      - "lang: rust"
       - "part: dependencies"

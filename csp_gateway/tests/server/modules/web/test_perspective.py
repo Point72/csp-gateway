@@ -1,3 +1,4 @@
+import dataclasses
 import gc
 import json
 import time
@@ -5,7 +6,7 @@ from datetime import UTC, date, datetime, timedelta, timezone
 from enum import Enum, auto
 from types import SimpleNamespace
 from typing import Annotated, ClassVar, Literal
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import csp
 import numpy as np
@@ -1205,12 +1206,12 @@ class TestAttributeEncoder:
         assert fast == dumped
 
     @pytest.mark.parametrize("cls", [_Serialized, _HoldsSerialized])
-    def test_python_serializers_fall_back_to_model_dump(self, cls):
-        encoder = cls.psp_arrow_encoder()
-        assert encoder._attributes is None
-        record = _Serialized(x=2) if cls is _Serialized else _HoldsSerialized(inner=_Serialized(x=2))
-        column = encoder.encode([record]).to_pylist()[0]
-        assert (column["x"] if cls is _Serialized else column["inner"]["x"]) == 4
+    def test_a_python_serializer_is_read_through_model_dump_for_its_column_only(self, cls):
+        records = [_Serialized(x=2), _Serialized(x=3)] if cls is _Serialized else [_HoldsSerialized(inner=_Serialized(x=2)), _HoldsSerialized()]
+        encoder, fast, dumped = self._both(cls, records)
+        assert encoder._attributes is not None
+        assert fast == dumped
+        assert (fast[0]["x"] if cls is _Serialized else fast[0]["inner"]["x"]) == 4
 
     def test_encoding_makes_no_per_record_objects_for_the_garbage_collector(self):
         # Container objects made per record and alive until the batch is encoded get promoted to the
@@ -1332,11 +1333,14 @@ class _HoldsRaw(GatewayStruct):
 
 
 class _RawSerialized(_RawSummarized):
-    """A python serializer on another field, which puts the whole struct type on the `model_dump` path."""
+    """A python serializer on another field, and the whole struct type on the `model_dump` path."""
 
     @field_serializer("x")
     def _double(self, value: int) -> int:
         return value * 2
+
+    def _implicitly_unset(self):
+        return super()._implicitly_unset()
 
 
 class _HoldsRawSerialized(GatewayStruct):
@@ -1528,11 +1532,10 @@ class _Quoted(GatewayStruct):
 
 
 class _QuotedDumped(_Quoted):
-    """Read through `model_dump`: a python-mode serializer could give something other than the attribute."""
+    """Read through `model_dump`: the fields it leaves unset are its own to say."""
 
-    @field_serializer("price")
-    def _price(self, value):
-        return value
+    def _implicitly_unset(self):
+        return super()._implicitly_unset()
 
 
 @pytest.mark.parametrize("cls", [_Quoted, _QuotedDumped])
@@ -1738,9 +1741,24 @@ class TestJsonOnlySerializers:
         assert (row["leaf"]["id"], row["leaf"]["n"]) == ("a", 100.0)
         assert isinstance(row["leaf"]["timestamp"], datetime)
 
-    @pytest.mark.parametrize("cls", [_JsonSerialized, _JsonLeaf, _HoldsJsonLeaf, _JsonModel])
-    def test_struct_types_with_one_are_read_through_model_dump(self, cls):
-        assert cls.psp_arrow_encoder()._attributes is None
+    def test_a_field_serializer_is_read_through_model_dump_for_its_column_only(self):
+        records = [
+            _JsonSerialized(
+                price=1.5, when=datetime(2024, 1, 2, 3, 4, 5), day=date(2024, 1, 2), scaled=[1.0], leaf=_JsonLeaf(n=1.0), leaves=[_JsonLeaf()]
+            ),
+            _JsonSerialized(),
+        ]
+        for cls, items in (
+            (_JsonSerialized, records),
+            (_JsonLeaf, [_JsonLeaf(n=2.0), _JsonLeaf()]),
+            (_HoldsJsonLeaf, [_HoldsJsonLeaf(leaf=_JsonLeaf(n=3.0))]),
+        ):
+            encoder = cls.psp_arrow_encoder()
+            assert encoder._attributes is not None
+            assert encoder.encode(items).to_pylist() == encoder._encode_dumped(items).to_pylist()
+
+    def test_a_model_serializer_is_read_through_model_dump(self):
+        assert _JsonModel.psp_arrow_encoder()._attributes is None
 
     def test_the_serializers_of_timestamps_and_csp_enums_are_not_counted(self):
         spec = psp_module._arrow_spec(_Wide, None)
@@ -2001,7 +2019,7 @@ class TestEncoderEdgeCases:
             b: Doubled = Doubled()
 
         encoder = PspArrowEncoder(Pair)
-        assert encoder._attributes is None
+        assert encoder._attributes is not None
         assert encoder.encode([Pair(a=Doubled(n=1))]).to_pylist() == [{"a": {"n": 2}, "b": {"n": 0}}]
 
     def test_core_schema_walk(self):
@@ -2035,7 +2053,7 @@ class TestEncoderEdgeCases:
     )
     def test_unfamiliar_core_schemas_use_model_dump(self, core_schema):
         cls = type("NotAStruct", (), {} if core_schema is None else {"__pydantic_core_schema__": core_schema})
-        assert not psp_module._reads_like_model_dump(psp_module._ArrowSpec(cls, [], [], {}, {}))
+        assert psp_module._attribute_reads(psp_module._ArrowSpec(cls, [], [], {}, {})) is None
 
 
 class TestModuleEdgeCases:
@@ -2073,3 +2091,318 @@ class TestModuleEdgeCases:
         assert not [column for column in slim.columns() if column.startswith("sub")]
         # The one batch feeds both tables, each through its own encoder.
         assert full.size() == slim.size() == 1
+
+
+class _TwiceSerialized(GatewayStruct):
+    a: int = 0
+    b: float = 0.0
+    c: str = ""
+
+    @field_serializer("a", "b")
+    def _double(self, value):
+        return value * 2
+
+
+class _ThriceSerialized(_TwiceSerialized):
+    @field_serializer("a", "b")
+    def _double(self, value):
+        return value * 3
+
+
+class _SafeSerialized(GatewayStruct):
+    """A serializer on a field with no default, which a record can leave unset."""
+
+    x: int
+
+    @field_serializer("x")
+    def _double(self, value):
+        return None if value is None else value * 2
+
+
+class _HoldsSafeSerialized(GatewayStruct):
+    inner: _SafeSerialized | None = None
+    many: list[_SafeSerialized] = []
+
+
+class TestSerializedColumns:
+    """Columns with a serializer are dumped for the whole batch in one call, and match `model_dump`."""
+
+    def test_a_batch_is_dumped_without_a_model_dump_per_record(self):
+        encoder = _TwiceSerialized.psp_arrow_encoder()
+        assert set(encoder._attributes._dumped) == {"a", "b"}
+        records = [_TwiceSerialized(a=1, b=1.5, c="x"), _TwiceSerialized(a=2, b=2.5, c="y")]
+        expected = encoder._encode_dumped(records).to_pylist()
+        with patch.object(_TwiceSerialized, "model_dump", side_effect=AssertionError("model_dump")):
+            rows = encoder.encode(records).to_pylist()
+        assert [(row["a"], row["b"], row["c"]) for row in rows] == [(2, 3.0, "x"), (4, 5.0, "y")]
+        assert rows == expected
+
+    def test_a_batch_longer_than_one_call_takes(self, monkeypatch):
+        monkeypatch.setattr(psp_module, "_SERIALIZE_CHUNK", 2)
+        encoder = _TwiceSerialized.psp_arrow_encoder()
+        records = [_TwiceSerialized(a=i, b=i / 2, c=str(i)) for i in range(5)]
+        assert encoder.encode(records).to_pylist() == encoder._encode_dumped(records).to_pylist()
+
+    def test_records_of_a_subclass_are_dumped_with_their_own_serializers(self):
+        encoder = _TwiceSerialized.psp_arrow_encoder()
+        records = [_TwiceSerialized(a=1, b=1.5, c="x"), _ThriceSerialized(a=2, b=2.5, c="y")]
+        with patch.object(_TwiceSerialized, "model_dump", autospec=True, side_effect=_TwiceSerialized.model_dump) as model_dump:
+            rows = encoder.encode(records).to_pylist()
+        # One dump per record for the two columns together.
+        assert model_dump.call_count == len(records)
+        assert [(row["a"], row["b"]) for row in rows] == [(2, 3.0), (6, 7.5)]
+        assert rows == encoder._encode_dumped(records).to_pylist()
+
+    def test_unset_fields_and_missing_structs_are_null(self):
+        dropped = _SafeSerialized(x=3)
+        dropped.__pydantic_fields_set__.discard("x")
+        leaves = [_SafeSerialized(x=1), _SafeSerialized(), dropped]
+        encoder = _SafeSerialized.psp_arrow_encoder()
+        assert encoder._attributes is not None
+        assert [row["x"] for row in encoder.encode(leaves).to_pylist()] == [2, None, None]
+        assert encoder.encode(leaves).to_pylist() == encoder._encode_dumped(leaves).to_pylist()
+
+        holders = [_HoldsSafeSerialized(inner=leaves[0], many=leaves), _HoldsSafeSerialized(), _HoldsSafeSerialized(inner=None, many=[])]
+        encoder = _HoldsSafeSerialized.psp_arrow_encoder()
+        assert encoder._attributes is not None
+        assert encoder.encode(holders).to_pylist() == encoder._encode_dumped(holders).to_pylist()
+
+    def test_a_schema_of_another_shape_is_dumped_per_record(self):
+        assert psp_module._rows_serializer(type("NotAStruct", (), {"__pydantic_core_schema__": {"type": "int"}})) is None
+        assert psp_module._rows_serializer(_ModelSerialized) is None
+
+
+@dataclasses.dataclass
+class _Point:
+    x: int
+    tags: set
+
+
+class _Blobs(GatewayStruct):
+    blob: dict = {}
+    blobs: list[dict] = []
+    typed: dict[str, _Leaf] = {}
+
+
+class TestDictColumns:
+    """A dict is written as JSON text from the attribute, unless it holds something `model_dump` would change."""
+
+    def test_plain_dicts_are_written_without_model_dump(self):
+        encoder = _Blobs.psp_arrow_encoder()
+        assert set(encoder._attributes._raw_dicts) == {"blob", "blobs"}
+        assert set(encoder._attributes._dumped) == {"typed"}
+        now = datetime(2026, 11, 16, 12, 0, 0)
+        records = [
+            _Blobs(blob={"a": [1, {"when": now}], 2: (1, 2), "color": _Color.RED, "raw": b"x", "none": None}, blobs=[{"a": 1}, {}]),
+            _Blobs(blob={}, blobs=[]),
+            _Blobs(),
+        ]
+        expected = encoder._encode_dumped(records).to_pylist()
+        with patch.object(_Blobs, "model_dump", side_effect=AssertionError("model_dump")):
+            # `typed` is still dumped, so leave it out to show the other two are not.
+            fast = _Blobs.psp_arrow_encoder({"typed"}).encode(records).to_pylist()
+        assert fast == [{key: value for key, value in row.items() if key != "typed"} for row in expected]
+        assert encoder.encode(records).to_pylist() == expected
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            {"leaf": _Leaf(n=1, when=datetime(2026, 11, 16))},
+            {"deep": [{"leaf": _Leaf(n=2, when=datetime(2026, 11, 16))}]},
+            {"point": _Point(x=1, tags={1})},
+            {"ints": {1, 2, 3}},
+            {"big": 2**70},
+        ],
+    )
+    def test_dicts_model_dump_would_change_are_read_through_it(self, value):
+        encoder = _Blobs.psp_arrow_encoder({"typed"})
+        records = [_Blobs(blob=value, blobs=[value, {"plain": 1}]), _Blobs(blob={"plain": 1})]
+
+        def outcome(encode):
+            try:
+                return encode(records).to_pylist()
+            except Exception as error:  # noqa: BLE001 -- whatever the `model_dump` path raises, this one does
+                return type(error)
+
+        assert outcome(encoder.encode) == outcome(encoder._encode_dumped)
+
+
+class _DropsColumn(GatewayStruct):
+    keep: int = 0
+    drop: list[int] = []
+
+    @classmethod
+    def psp_schema(cls, excluded_columns=None):
+        schema = super().psp_schema(excluded_columns)
+        schema.pop("drop", None)
+        return schema
+
+
+class _HoldsDropsColumn(GatewayStruct):
+    inner: _DropsColumn
+
+
+class _SameSchema(GatewayStruct):
+    x: int = 0
+    leaf: _Leaf | None = None
+
+    @classmethod
+    def psp_schema(cls, excluded_columns=None):
+        return dict(super().psp_schema(excluded_columns))
+
+
+class _TypedParams(GatewayStruct):
+    """A dict shown as typed columns, with a `psp_schema` that says the same as its override."""
+
+    params: dict = {}
+
+    @classmethod
+    def psp_field_overrides(cls, excluded_columns=None):
+        return {"params": PspField(pyarrow.struct([("limit", pyarrow.float64()), ("venue", pyarrow.string())]), convert=dict, raw=True)}
+
+    @classmethod
+    def psp_schema(cls, excluded_columns=None):
+        schema = super().psp_schema(excluded_columns)
+        assert {"params.limit": float, "params.venue": str}.items() <= schema.items()
+        return schema
+
+
+class TestSchemaOverrides:
+    """An overridden `psp_schema` has to agree with the encoder, which is what makes the table."""
+
+    @pytest.mark.parametrize("cls", [_DropsColumn, _HoldsDropsColumn])
+    def test_a_psp_schema_the_encoder_does_not_give_is_an_error(self, cls):
+        with pytest.raises(TypeError, match=r"_DropsColumn.psp_schema is overridden.*only in the encoder \['drop'\]"):
+            cls.psp_arrow_encoder()
+
+    def test_excluding_the_column_agrees_with_the_schema(self):
+        encoder = PspArrowEncoder(_DropsColumn, {"drop"})
+        assert encoder.schema.names == ["id", "timestamp", "keep"]
+
+    @pytest.mark.parametrize("cls", [_SameSchema, _TypedParams])
+    def test_a_psp_schema_the_encoder_gives_is_accepted(self, cls):
+        encoder = cls.psp_arrow_encoder()
+        assert set(cls.psp_schema()) == set(psp_schema(cls))
+        assert encoder._attributes is not None
+
+    def test_a_dict_shown_as_typed_columns(self):
+        (row,) = _TypedParams.psp_arrow_encoder().encode([_TypedParams(params={"limit": 1.5, "venue": "XNAS", "other": 1})]).to_pylist()
+        assert row["params"] == {"limit": 1.5, "venue": "XNAS"}
+
+
+class _Scalars(GatewayStruct):
+    """One of every column kind `_psp_native` reads, and a struct of them."""
+
+    f: float
+    i: int
+    flag: bool
+    s: str
+    color: _Color
+    csp_color: _CspColor
+    when: datetime
+    day: date
+    leaf: _Leaf | None = None
+    leaves: list[_Leaf] = []
+
+
+def _scalar_records():
+    east = timezone(timedelta(hours=5, minutes=30))
+    leaf = _Leaf(n=7, when=datetime(2026, 11, 16, 12, 0, 0, 1, tzinfo=east))
+    return [
+        _Scalars(
+            f=1.5,
+            i=-(2**40),
+            flag=True,
+            s="héllo",
+            color=_Color.RED,
+            csp_color=_CspColor.BLUE,
+            when=datetime(1969, 12, 31, 23, 59, 59, 999999),
+            day=date(1900, 1, 1),
+            leaf=leaf,
+            leaves=[leaf, _Leaf()],
+        ),
+        # Every field unset, then explicit Nones and empties.
+        _Scalars(),
+        _Scalars(f=None, s="", flag=False, when=datetime(2026, 11, 16, tzinfo=UTC), day=date(2026, 2, 28), leaf=None),
+        _Scalars(f=float("inf"), i=2**63 - 1, s="x" * 5000, when=datetime(2026, 11, 16, tzinfo=timezone(timedelta(hours=-8)))),
+    ]
+
+
+@pytest.mark.skipif(psp_module._psp_native is None, reason="the csp_gateway.csp_gateway extension is not built")
+class TestNativeColumns:
+    """`_psp_native` gives the columns pyarrow builds from the same attributes."""
+
+    @staticmethod
+    def _outcome(encoder, records):
+        try:
+            return encoder.encode(records).to_pylist()
+        except Exception as error:  # noqa: BLE001 -- the two paths are to fail alike, too
+            return type(error)
+
+    @pytest.mark.parametrize("cls,records", [(_Scalars, _scalar_records), (_Wide, _wide_records)])
+    def test_native_columns_match_pyarrow(self, cls, records, monkeypatch):
+        native = cls.psp_arrow_encoder()
+        monkeypatch.setattr(psp_module, "_psp_native", None)
+        pure = cls.psp_arrow_encoder()
+        assert {column[0] for column in native._attributes._native} >= {"id", "timestamp", "i", "f", "s", "flag", "color", "csp_color"}
+        assert pure._attributes._native == ()
+        items = records()
+        assert native.encode(items).equals(pure.encode(items))
+        assert native.encode(items).to_pylist() == native._encode_dumped(items).to_pylist()
+
+    def test_a_value_set_but_not_in_the_fields_set_is_null(self):
+        record = _Scalars(f=1.5, s="a")
+        record.__pydantic_fields_set__.discard("f")
+        encoder = _Scalars.psp_arrow_encoder()
+        (row,) = encoder.encode([record]).to_pylist()
+        assert (row["f"], row["s"]) == (None, "a")
+        assert [row] == encoder._encode_dumped([record]).to_pylist()
+
+    @pytest.mark.parametrize(
+        "field,value",
+        [
+            ("f", 1),
+            ("f", np.float64(2.5)),
+            ("i", True),
+            ("i", 2**70),
+            ("i", np.int64(3)),
+            ("flag", 1),
+            ("s", _CspColor.RED),
+            ("s", "\ud800"),
+            ("color", "RED"),
+            ("color", 1),
+            ("when", date(2026, 1, 1)),
+            ("when", np.datetime64("2026-01-01T00:00:00")),
+            ("day", datetime(2026, 1, 1, 12)),
+        ],
+    )
+    def test_values_not_of_the_column_type_are_left_to_pyarrow(self, field, value, monkeypatch):
+        records = [_Scalars(f=1.5, i=1, s="a"), _Scalars.model_construct(**{field: value})]
+        native = _Scalars.psp_arrow_encoder()
+        monkeypatch.setattr(psp_module, "_psp_native", None)
+        pure = _Scalars.psp_arrow_encoder()
+        assert self._outcome(native, records) == self._outcome(pure, records)
+
+
+class TestChunkedBatches:
+    def test_a_large_batch_is_encoded_in_chunks(self, monkeypatch):
+        monkeypatch.setattr(psp_module, "_ENCODE_CHUNK", 2)
+        encoder = _Scalars.psp_arrow_encoder()
+        records = _scalar_records() + _scalar_records()[:1]
+        table = encoder.encode(records)
+        assert table.num_rows == 5
+        assert {column.num_chunks for column in table.columns} == {3}
+        assert table.to_pylist() == encoder._encode_dumped(records).to_pylist()
+        # Lists explode into rows, which the count below is to be free of.
+        flat = _Scalars.psp_arrow_encoder({"leaves"})
+        perspective_table = Server().new_local_client().table(flat.empty_ipc())
+        perspective_table.update(flat.encode_ipc(records))
+        assert perspective_table.size() == 5
+
+    def test_a_partial_batch_drops_the_same_columns_from_every_chunk(self, monkeypatch):
+        monkeypatch.setattr(psp_module, "_ENCODE_CHUNK", 1)
+        encoder = _Scalars.psp_arrow_encoder({"timestamp"})
+        records = [_Scalars(id="a", f=1.0), _Scalars(id="b", f=2.0, s="dropped")]
+        table = encoder.encode(records, partial=True)
+        assert table.column_names == ["id", "f", "leaf", "leaves"]
+        assert table.column("f").to_pylist() == [1.0, 2.0]

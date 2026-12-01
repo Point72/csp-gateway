@@ -9,6 +9,7 @@ Makefile linguist-documentation
 *.json text=auto eol=lf
 *.md text=auto eol=lf
 *.py text=auto eol=lf
+*.rs text=auto eol=lf
 *.toml text=auto eol=lf
 *.ts text=auto eol=lf
 *.yaml text=auto eol=lf
