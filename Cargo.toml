@@ -1,0 +1,18 @@
+[package]
+name = "csp_gateway_py"
+version = "3.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+name = "csp_gateway"
+path = "rust/python/lib.rs"
+crate-type = ["cdylib"]
+
+[dependencies]
+csp_gateway = { path = "./rust", version = "*" }
+pyo3 = { version = "0.30.1", features = ["multiple-pymethods"] }
+
+[profile.release]
+panic = 'abort'
+lto = true
