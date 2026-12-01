@@ -1,8 +1,9 @@
-`csp-gateway` is written in Python. While prebuilt wheels are provided for end users, it is also straightforward to build `csp-gateway` from either the Python [source distribution](https://packaging.python.org/en/latest/specifications/source-distribution-format/) or the GitHub repository.
+`csp-gateway` is written in Python and Rust. While prebuilt wheels are provided for end users, it is also straightforward to build `csp-gateway` from either the Python [source distribution](https://packaging.python.org/en/latest/specifications/source-distribution-format/) or the GitHub repository.
 
 - [Make commands](#make-commands)
 - [Prerequisites](#prerequisites)
 - [Clone](#clone)
+- [Install Rust](#install-rust)
 - [Install Python dependencies](#install-python-dependencies)
 - [Build](#build)
 - [Lint and Autoformat](#lint-and-autoformat)
@@ -36,6 +37,10 @@ git clone https://github.com/Point72/csp-gateway.git
 cd csp-gateway
 ```
 
+## Install Rust
+
+Follow the instructions for [installing Rust](https://rustup.rs) for your system.
+
 ## Install Python dependencies
 
 Python build and develop dependencies are specified in the `pyproject.toml`, but you can manually install them:
@@ -58,13 +63,13 @@ make build
 
 `csp-gateway` has linting and auto formatting.
 
-| Language   | Linter      | Autoformatter | Description |
-| :--------- | :---------- | :------------ | :---------- |
-| Python     | `ruff`      | `ruff`        | Style       |
-| Python     | `ruff`      | `ruff`        | Imports     |
-| JavaScript | `prettier`  | `prettier`    | Style       |
-| Markdown   | `mdformat`  | `mdformat`    | Style       |
-| Markdown   | `codespell` |               | Spelling    |
+| Language | Linter      | Autoformatter | Description |
+| :------- | :---------- | :------------ | :---------- |
+| Python   | `ruff`      | `ruff`        | Style       |
+| Python   | `ruff`      | `ruff`        | Imports     |
+| Rust     | `clippy`    | `clippy`      | Style       |
+| Markdown | `mdformat`  | `mdformat`    | Style       |
+| Markdown | `codespell` |               | Spelling    |
 
 **Python Linting**
 
@@ -76,6 +81,18 @@ make lint-py
 
 ```bash
 make fix-py
+```
+
+**Rust Linting**
+
+```bash
+make lint-rs
+```
+
+**Rust Autoformatting**
+
+```bash
+make fix-rs
 ```
 
 **Documentation Linting**
@@ -92,7 +109,7 @@ make fix-docs
 
 ## Testing
 
-`csp-gateway` has both Python and JavaScript tests. The bulk of the functionality is tested in Python, which can be run via `pytest`. First, install the Python development dependencies with
+`csp-gateway` has both Python and Rust tests. The bulk of the functionality is tested in Python, which can be run via `pytest`. First, install the Python development dependencies with
 
 ```bash
 make develop
@@ -102,4 +119,10 @@ make develop
 
 ```bash
 make test-py
+```
+
+**Rust**
+
+```bash
+make test-rs
 ```

@@ -1149,21 +1149,31 @@ Additional configuration is available:
 
 ### Pydantic serializers are slow
 
-Perspective shows what a struct's pydantic serializers return, as the REST API does, but a struct type that has one of its own is several times slower to feed to Perspective:
+Perspective shows what a struct's pydantic serializers return, as the REST API does, but a serializer makes a struct type slower to feed to Perspective. How much slower depends on where the serializer is:
 
-| Struct type                                                                     | Encoding 10,000 records |
-| ------------------------------------------------------------------------------- | ----------------------- |
-| No serializer of its own                                                        | about 5 ms              |
-| A serializer (`@field_serializer`, `@model_serializer`, `PlainSerializer`, ...) | about 25 ms             |
-| A JSON-only serializer (`when_used="json"` or `when_used="json-unless-none"`)   | about 45 ms             |
+| Struct type                                                            | Encoding 10,000 records |
+| ---------------------------------------------------------------------- | ----------------------- |
+| No serializer of its own                                               | about 6 ms              |
+| A serializer on a plain field (`@field_serializer`, `PlainSerializer`) | about 14 ms             |
+| A JSON-only serializer on a plain field (`when_used="json"`)           | about 32 ms             |
+| A serializer on the model, or on a struct, enum or dict field          | about 26 ms             |
 
 - **No serializer**: columns are built straight from the records' attributes.
-- **A serializer**: every record is dumped with `model_dump()` first, which makes a dict per record.
-- **A JSON-only serializer**: every record is dumped a second time, in JSON mode, for the fields the serializer applies to.
+- **A serializer on a plain field**: only that column goes through pydantic, in one call for the batch. A plain field is a number, string, boolean, date or time, a list of them, or a dict of them.
+- **A JSON-only serializer on a plain field**: every record is dumped in JSON mode for the fields the serializer applies to.
+- **A serializer anywhere else**: every record is dumped with `model_dump()` first, which makes a dict per record. A struct type that holds one of these, as a field or in a list, is read the same way.
 
-A struct type that holds one of these, as a field or in a list, is read the same slow way. The serializers `GatewayStruct` and `csp.Enum` come with do not count.
+The serializers `GatewayStruct` and `csp.Enum` come with do not count.
 
 A JSON-only serializer has to return a value of the field's own type, because the column's type comes from the field's annotation: one that formats a `float` as text fails the update, which is logged and dropped. Dates and times are the exception, and may be returned as ISO 8601 text. The serializer is not run on a field the record leaves unset.
+
+### Changing a struct's columns
+
+A table's columns come from the struct type's `psp_arrow_encoder()`. To change them, return a `PspField` per field from `psp_field_overrides`, or pass more `excluded_columns` to the encoder in `psp_arrow_encoder`. Overriding `psp_schema` alone changes nothing, so a struct type whose `psp_schema` names other columns than its encoder gives fails at startup with a `TypeError` that lists the difference.
+
+### The native column reader
+
+The `csp-gateway` wheel has a Rust extension, `csp_gateway.csp_gateway`, that reads numbers, strings, booleans, enums, dates and times into Arrow buffers in one pass over a batch. With it, the 10,000 records without a serializer above take about 2 ms. pyarrow builds the same columns for a value that is not exactly its column's type, and wherever the extension is not installed, as with the `csp-gateway-client` wheel.
 
 ## MountRestRoutes
 

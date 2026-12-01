@@ -2,6 +2,7 @@
 requires = [
     "hatchling",
     "hatch-multi>=1",
+    "hatch-rs>=0.6.1",
 ]
 build-backend = "hatchling.build"
 
@@ -22,6 +23,7 @@ keywords = [
 
 classifiers = [
     "Development Status :: 3 - Alpha",
+    "Programming Language :: Rust",
     "Programming Language :: Python",
     "Programming Language :: Python :: Implementation :: CPython",
     "Programming Language :: Python :: Implementation :: PyPy",
@@ -42,8 +44,10 @@ develop = [
     "build",
     "bump-my-version",
     "check-dist",
+    "cibuildwheel",
     "codespell",
     "hatch-multi>=1",
+    "hatch-rs>=0.6.1",
     "hatchling",
     "mdformat",
     "mdformat-tables>=1",
@@ -136,6 +140,11 @@ current_version = "3.0.0"
 commit = true
 tag = false
 commit_args = "-s"
+pre_commit_hooks = [
+    "cargo update --workspace",
+    "cargo update --manifest-path rust/Cargo.toml --workspace",
+    "git add Cargo.lock rust/Cargo.lock",
+]
 
 [[tool.bumpversion.files]]
 filename = "csp_gateway/__init__.py"
@@ -151,6 +160,36 @@ replace = 'version = "{new_version}"'
 filename = "examples/Client.ipynb"
 search = '"version": "{current_version}"'
 replace = '"version": "{new_version}"'
+
+[[tool.bumpversion.files]]
+filename = "Cargo.toml"
+search = 'version = "{current_version}"'
+replace = 'version = "{new_version}"'
+
+[[tool.bumpversion.files]]
+filename = "rust/Cargo.toml"
+search = 'version = "{current_version}"'
+replace = 'version = "{new_version}"'
+
+[tool.cibuildwheel]
+build = "cp311-* cp312-* cp313-* cp314-*"
+# The wheel is tested whole by the `test` job of the build workflow, which installs it.
+test-command = "python -c \"from csp_gateway.csp_gateway import psp\""
+
+[tool.cibuildwheel.linux]
+before-all = """
+curl https://sh.rustup.rs -sSf | sh -s -- --default-toolchain=stable --profile=minimal -y
+rustup target add aarch64-unknown-linux-gnu
+rustup target add x86_64-unknown-linux-gnu
+rustup show
+"""
+before-build = "cargo clean --manifest-path {package}/Cargo.toml && rm -f {package}/csp_gateway/*.so"
+environment = {PATH="$HOME/.cargo/bin:$PATH", CARGO_TERM_COLOR="always"}
+skip = "*i686* *musllinux*"
+
+[tool.cibuildwheel.macos]
+environment = {PATH="$HOME/.cargo/bin:$PATH", CARGO_TERM_COLOR="always", MACOS_DEPLOYMENT_TARGET=11.0}
+archs = "arm64"
 
 [tool.coverage.run]
 branch = true
@@ -171,22 +210,44 @@ fail_under = 50
 [tool.hatch.build.sources]
 src = "/"
 
+[tool.hatch.build.hooks.hatch-rs]
+verbose = true
+abi3 = false
+module = "csp_gateway"
+path = "."
+env = { PYO3_BUILD_EXTENSION_MODULE = "1" }
+
 [tool.hatch.build.targets.sdist]
 packages = [
     "csp_gateway",
+    "rust",
+    "Cargo.toml",
+    "Cargo.lock",
 ]
 exclude = [
+    "*.dll",
+    "*.dylib",
+    "*.so",
+    "*.pyd",
     "docs",
     "examples",
+    "rust/Makefile",
+    "target",
 ]
 
 [tool.hatch.build.targets.wheel]
+artifacts = [
+    "csp_gateway/*.dll",
+    "csp_gateway/*.dylib",
+    "csp_gateway/*.so",
+]
 packages = [
     "csp_gateway",
 ]
 exclude = [
     "docs",
     "examples",
+    "rust",
 ]
 
 [tool.hatch.metadata.hooks.hatch-multi]

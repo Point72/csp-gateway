@@ -27,13 +27,30 @@ permissions:
 
 jobs:
   build:
+    name: build (${{ matrix.os }}-${{ matrix.python.version }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 45
 
     strategy:
       matrix:
-        os: [ubuntu-latest]
-        python-version: ["3.11", "3.14"]
+        # The Rust extension makes the wheel specific to a platform and a Python version.
+        os: [ubuntu-latest, macos-latest]
+        python:
+          - version: "3.11"
+            cibuildwheel: "cp311"
+            primary: true
+          - version: "3.12"
+            cibuildwheel: "cp312"
+            primary: false
+          - version: "3.13"
+            cibuildwheel: "cp313"
+            primary: false
+          - version: "3.14"
+            cibuildwheel: "cp314"
+            primary: false
+
+    env:
+      CIBW_BUILD: "${{ matrix.python.cibuildwheel }}-*"
 
     steps:
       - name: Checkout
@@ -44,7 +61,10 @@ jobs:
       - name: Setup Python
         uses: actions-ext/python/setup@d8fa97566b70553350d6745e8b0a62db2e3c9cae
         with:
-          version: ${{ matrix.python-version }}
+          version: ${{ matrix.python.version }}
+
+      - name: Setup Rust
+        uses: actions-ext/rust/setup@af6343171cd1a86c4183da96de7eb96e15599662
 
       - name: Install dependencies
         run: make develop
@@ -69,7 +89,7 @@ jobs:
       - name: Upload test results
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
-          name: test-results-${{ matrix.os }}-${{ matrix.python-version }}
+          name: test-results-${{ matrix.os }}-${{ matrix.python.version }}
           path: '**/junit.xml'
         if: ${{ always() }}
 
@@ -84,9 +104,31 @@ jobs:
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
 
-      - name: Build distributions
-        run: make dist
+      - name: Build distributions (Linux)
+        run: |
+          rm -rf dist
+          make dist-py-wheel
+          make dist-check
+        env:
+          CIBW_ARCHS_LINUX: native
         if: matrix.os == 'ubuntu-latest'
+
+      - name: Build distributions (macOS)
+        run: |
+          rm -rf dist
+          make dist-py-wheel
+          make dist-check
+        env:
+          CIBW_ENVIRONMENT_MACOS: MACOSX_DEPLOYMENT_TARGET=11.0
+        if: matrix.os == 'macos-latest'
+
+      - name: Build source and client distributions
+        run: |
+          make dist-rs
+          make dist-py-sdist
+          make dist-py-client
+          make dist-check
+        if: matrix.os == 'ubuntu-latest' && matrix.python.primary
 
       - name: Test wheel
         uses: actions-ext/python/test-wheel@d8fa97566b70553350d6745e8b0a62db2e3c9cae
@@ -98,14 +140,13 @@ jobs:
         uses: actions-ext/python/test-sdist@d8fa97566b70553350d6745e8b0a62db2e3c9cae
         with:
           module: csp_gateway
-        if: matrix.os == 'ubuntu-latest'
+        if: matrix.os == 'ubuntu-latest' && matrix.python.primary
 
       - name: Upload distributions
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
-          name: dist
+          name: dist-${{ matrix.os }}-${{ matrix.python.version }}
           path: dist
-        if: matrix.os == 'ubuntu-latest'
 
   test:
     runs-on: ${{ matrix.os }}
@@ -130,7 +171,7 @@ jobs:
       - name: Download wheels
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: dist
+          name: dist-${{ matrix.os }}-${{ matrix.python-version }}
 
       - name: Install wheels
         run: uv pip install `ls csp_gateway-*.whl`[develop] --target .
@@ -138,7 +179,7 @@ jobs:
       - name: Test
         run: |
           python -m playwright install --with-deps chromium
-          make coverage
+          make coverage-py
 
       - name: Upload test results (Python)
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -184,7 +225,7 @@ jobs:
       - name: Download wheels
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: dist
+          name: dist-ubuntu-latest-3.11
 
       - name: Install wheels
         run: uv pip install `ls csp_gateway_${{ matrix.wheel }}-*.whl`
