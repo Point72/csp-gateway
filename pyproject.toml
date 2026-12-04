@@ -38,7 +38,7 @@ dynamic = [
 
 [project.optional-dependencies]
 develop = [
-    "asv",
+    "benched",
     "build",
     "bump-my-version",
     "check-dist",
@@ -126,6 +126,9 @@ csp_gateway_client = "csp_gateway.client.cli:main"
 Repository = "https://github.com/Point72/csp-gateway"
 Homepage = "https://github.com/Point72/csp-gateway/wiki"
 
+[tool.benched]
+benchmark_paths = ["csp_gateway/benchmarks"]
+
 [tool.bumpversion]
 current_version = "3.0.0"
 commit = true
@@ -194,6 +197,9 @@ primary = [
 addopts = [
     "-vvv",
     "--junitxml=junit.xml",
+]
+markers = [
+    "slow: benchmark cases too large for a quick run",
 ]
 testpaths = "csp_gateway/tests"
 
