@@ -647,11 +647,13 @@ class BaseGatewayClient(BaseModel):
                 return wrapper.as_struct()
             else:
                 return wrapper
-        elif resp.status_code == 404:
-            raise ServerRouteNotFoundException(resp_json.get("detail"))
+        # Errors carry a `detail`, except a heartbeat while the graph is not running, which keeps its usual list body
+        detail = resp_json.get("detail") if isinstance(resp_json, dict) else resp_json
+        if resp.status_code == 404:
+            raise ServerRouteNotFoundException(detail)
         elif resp.status_code == 422:
-            raise ServerUnprocessableException(resp_json.get("detail"))
-        raise ServerUnknownException(f"{resp.status_code}: {resp_json.get('detail')}")
+            raise ServerUnprocessableException(detail)
+        raise ServerUnknownException(f"{resp.status_code}: {detail}")
 
     def _get(
         self,
@@ -1019,7 +1021,7 @@ class SyncGatewayClientMixin:
         if return_type_override is not None:
             old_return_type = self.config.return_type
             self.config.return_type = return_type_override
-        if field in ("shutdown",):
+        if field in ("shutdown", "start", "stop"):
             res = self._post("{}/{}".format("controls", field), data=data, timeout=timeout)
         else:
             res = self._get("{}/{}".format("controls", field), timeout=timeout)
@@ -1372,7 +1374,7 @@ class SyncGatewayClient(SyncGatewayClientMixin, BaseGatewayClient):
 class AsyncGatewayClientMixin:
     @_raiseIfNotMounted
     async def controls(self, field: str = "", data: Any = None, timeout: float = _DEFAULT_TIMEOUT) -> ResponseType:
-        if field in ("shutdown",):
+        if field in ("shutdown", "start", "stop"):
             return await self._postasync("{}/{}".format("controls", field), data=data, timeout=timeout)
         return await self._getasync("{}/{}".format("controls", field), timeout=timeout)
 

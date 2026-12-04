@@ -463,7 +463,7 @@ class GatewayClientCLI:
     def send(self, client: BaseGatewayClient, args: argparse.Namespace) -> Any:
         return client.send(args.channel, args.data, **self.request_kwargs(args))
 
-    @command(help="Run a management control, e.g. heartbeat, stats or shutdown")
+    @command(help="Run a management control, e.g. heartbeat, stats, start, stop or shutdown")
     @argument("control", nargs="?", default="", help="Control name. Omit to list controls.")
     @argument("--data", type=json_argument, default=None, help="JSON payload, @file or - for stdin")
     def controls(self, client: BaseGatewayClient, args: argparse.Namespace) -> Any:

@@ -4,19 +4,20 @@ import os
 import signal
 import warnings
 from collections.abc import Callable
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from socket import gethostname
-from threading import Event, RLock
+from threading import Event, Lock, RLock
 from time import monotonic, sleep
-from typing import Any
+from typing import Any, Literal
 
 import csp
 from csp import ts
 from csp.impl.wiring import MAX_END_TIME as CSP_MAX_END_TIME
-from pydantic import Field, PrivateAttr, create_model, model_validator
+from csp.impl.wiring.threaded_runtime import ThreadRunner
+from pydantic import Field, PrivateAttr, TypeAdapter, create_model, model_validator
 
 from csp_gateway.server.settings import Settings
-from csp_gateway.utils import GatewayException
+from csp_gateway.utils import EngineNotRunningException, GatewayException
 
 from .csp import Channels, ChannelsFactory, ChannelsType, Module
 
@@ -31,6 +32,68 @@ log = logging.getLogger(__name__)
 
 # How often startup re-checks that the csp thread is still alive while waiting for it to signal.
 _STARTUP_LIVENESS_INTERVAL = 0.1
+
+# `starttime` / `endtime` arrive as strings from hydra config. timedelta is tried first so a bare
+# number is read as seconds rather than as a unix timestamp.
+_RUN_TIME_ADAPTER = TypeAdapter(timedelta | datetime | None)
+
+
+def _parse_run_time(value: datetime | timedelta | str | None) -> datetime | timedelta | None:
+    if isinstance(value, str):
+        # A numeric string would otherwise parse as a unix timestamp
+        try:
+            value = float(value)
+        except ValueError:
+            pass
+    return _RUN_TIME_ADAPTER.validate_python(value)
+
+
+def _as_local(value: datetime | timedelta | None) -> datetime | timedelta | None:
+    return value.astimezone() if isinstance(value, datetime) and value.tzinfo is None else value
+
+
+class _DeferredStart:
+    """Releases a deferred graph exactly once: at `at`, on request, or as a cancellation."""
+
+    def __init__(self, at: datetime | None):
+        self.at = at
+        self.built = Event()
+        self.cancelled = False
+        self._released = Event()
+        self._lock = Lock()
+
+    def release(self, cancel: bool = False) -> bool:
+        with self._lock:
+            if self._released.is_set():
+                return False
+            self.cancelled = cancel
+            self._released.set()
+            return True
+
+    def wait(self) -> bool:
+        """Block until released, returning False if the start was cancelled."""
+        timeout = None if self.at is None else max((self.at - datetime.now(UTC)).total_seconds(), 0)
+        if not self._released.wait(timeout):
+            self.release()
+        return not self.cancelled
+
+
+class _DeferredThreadRunner(ThreadRunner):
+    """A `ThreadRunner` that builds the graph immediately but only runs the engine once `deferred_start` is released.
+
+    The engine starts at the time of release, so timers and a `timedelta` endtime count from then. As the start time is
+    not known while the graph is built, `csp.engine_start_time()` and `csp.engine_end_time()` are None during wiring.
+    """
+
+    @staticmethod
+    def _run(output, graph, stopper, *args, deferred_start: _DeferredStart, endtime=CSP_MAX_END_TIME, realtime=True, **kwargs):
+        try:
+            context = csp.build_graph(ThreadRunner._wrapped_graph, graph, stopper, *args, realtime=realtime)
+            deferred_start.built.set()
+            if deferred_start.wait():
+                output["result"] = csp.run(context, endtime=endtime, realtime=realtime, **kwargs)
+        except Exception as e:  # noqa: BLE001 -- as in ThreadRunner, any graph error is handed to `join`
+            output["exc_info"] = e
 
 
 class GatewayChannels(Channels):
@@ -93,6 +156,11 @@ class Gateway(ChannelsFactory[GatewayChannels]):
     _assignment_lock: Any = PrivateAttr(default_factory=RLock)
     # Signalled by the csp thread once the engine is running or the graph build has failed.
     _startup_complete: Event = PrivateAttr(default_factory=Event)
+    # Set when the graph is deferred; gates the engine start.
+    _deferred_start: _DeferredStart | None = PrivateAttr(None)
+    _shutdown_on_graph_exit: Literal["always", "error", "never"] = PrivateAttr("always")
+    # True while modules mount routes, which reads the built channels before the engine runs.
+    _mounting: bool = PrivateAttr(False)
 
     def __init__(
         self,
@@ -148,8 +216,8 @@ class Gateway(ChannelsFactory[GatewayChannels]):
         return values
 
     def __getattribute__(self, attr: str) -> Any:
-        if attr in ("channels", "state") and not self.running:
-            raise GatewayException(f"Can only access `{attr}` when engine is running")
+        if attr in ("channels", "state") and not self.running and not self._mounting:
+            raise EngineNotRunningException(f"Can only access `{attr}` when engine is running")
         return object.__getattribute__(self, attr)
 
     def __setattr__(self, name: str, value: Any) -> None:
@@ -219,10 +287,12 @@ class Gateway(ChannelsFactory[GatewayChannels]):
         rest: bool = False,
         ui: bool = False,
         _in_test: bool = False,
-        starttime: datetime | None = None,
-        endtime: datetime | timedelta | None = None,
+        starttime: datetime | timedelta | str | None = None,
+        endtime: datetime | timedelta | str | None = None,
         build_timeout: int = 30,
         module_shutdown_timeout: int = 60,
+        defer: bool = False,
+        shutdown_on_graph_exit: Literal["always", "error", "never"] | None = None,
         **uvicorn_kwargs: Any,
     ) -> None:
         """Starts the application corresponding to the Gateway.
@@ -239,16 +309,46 @@ class Gateway(ChannelsFactory[GatewayChannels]):
             rest: Whether to launch the web application as part of the Gateway (i.e. for the REST endpoints). If `True`, will
                 force `block=False`.
             ui: Whether to equip the web application with the pieces necessary to run the Perspective-based UI.
-            starttime: Start time of the csp graph run.
-            endtime: End time of the csp graph run.
+            starttime: Start time of the csp graph run, or a `timedelta` delay (a number is seconds) from now. With
+                `realtime` and `rest` (or `defer`), a future `starttime` defers the graph (see `defer`), and a datetime
+                without a timezone is local time; otherwise it is UTC, as in csp.
+            endtime: End time of the csp graph run, or a `timedelta` runtime counted from the graph start. Timezones and
+                numbers are read as for `starttime`.
             build_timeout: Timeout that the web application uses to wait for the csp graph to start running successfully in the background.
                 If the csp graph is not running by the timeout, the web application will shut down.
             module_shutdown_timeout: Timeout that the shutdown method uses to wait for all the modules to shutdown
+            defer: Build the graph and start the web application without running the graph until `start_graph` is called
+                (`POST /controls/start`). A future `starttime` defers the graph without this flag, until `starttime` or
+                `start_graph`, whichever is first; a past `starttime` starts it immediately, catching up from
+                `starttime`, either way. Requires `realtime=True` and forces `block=False`.
+            shutdown_on_graph_exit: Whether the web application shuts down once the graph stops: `"always"`, only when
+                the graph raised (`"error"`), or `"never"` (keep serving until shutdown). Defaults to `"error"` for a
+                deferred graph and `"always"` otherwise.
             uvicorn_kwargs: Additional kwargs to pass to the [uvicorn server config](https://www.uvicorn.org/settings/). Also see `GatewayWebApp`.
         """
         # to avoid hard shutdown, starting webserver, etc
         self._in_test = _in_test
         self._module_shutdown_timeout = module_shutdown_timeout
+        if defer and not realtime:
+            raise ValueError("`defer=True` requires `realtime=True`")
+        if shutdown_on_graph_exit not in (None, "always", "error", "never"):
+            raise ValueError(f"Unknown `shutdown_on_graph_exit`: {shutdown_on_graph_exit!r}")
+        starttime = _parse_run_time(starttime)
+        endtime = _parse_run_time(endtime)
+        if isinstance(starttime, timedelta):
+            starttime = datetime.now(UTC) + starttime
+        # The graph may be deferred, which is scheduled on the wall clock, so naive times are local. Otherwise they
+        # keep csp's meaning (UTC), which replays from a past starttime line up against.
+        wall_clock = realtime and (rest or defer)
+        if wall_clock:
+            starttime = _as_local(starttime)
+            endtime = _as_local(endtime)
+        # A future starttime defers the graph so the web application can be up before it runs. A past one starts
+        # it now, catching up from starttime as csp does; `defer` alone only waits for `start_graph`.
+        run_on_thread = rest or defer
+        if starttime is not None:
+            defer = wall_clock and starttime > datetime.now(UTC)
+        self._shutdown_on_graph_exit = shutdown_on_graph_exit or ("error" if defer else "always")
 
         # Back-compat: in csp-gateway <2.5 auth was configured via
         # `Settings.AUTHENTICATE` / `Settings.API_KEY`. Apply those onto the
@@ -262,11 +362,20 @@ class Gateway(ChannelsFactory[GatewayChannels]):
                 csp.show_graph(self.graph, user_graph, graph_filename="outputs/gateway.png")
                 return
 
-            if rest:
+            if run_on_thread:
                 # Run csp blocking on thread, run app in foreground
                 block = False
 
-            if block:
+            if defer:
+                self._deferred_start = _DeferredStart(starttime)
+                self.output = _DeferredThreadRunner(
+                    self.graph,
+                    user_graph,
+                    deferred_start=self._deferred_start,
+                    realtime=realtime,
+                    endtime=endtime or CSP_MAX_END_TIME,
+                )
+            elif block:
                 # If blocking, run csp in foreground
                 self.output = csp.run(
                     self.graph,
@@ -413,8 +522,10 @@ class Gateway(ChannelsFactory[GatewayChannels]):
         # The csp thread signals both outcomes it can report, so the common paths wake immediately.
         # The polling interval is only a safety net for a thread that dies without signalling at all
         # (a failure raised inside csp.run before the graph function is entered).
+        # A deferred graph is only built here, so wait for the build rather than the engine start.
+        ready = self._deferred_start.built if self._deferred_start else self._startup_complete
         deadline = monotonic() + timeout
-        while not self._startup_complete.wait(_STARTUP_LIVENESS_INTERVAL):
+        while not ready.wait(_STARTUP_LIVENESS_INTERVAL):
             if not self.output.is_alive():
                 break
             if monotonic() >= deadline:
@@ -427,24 +538,67 @@ class Gateway(ChannelsFactory[GatewayChannels]):
             log.critical("Startup of graph failed, shutting down")
             raise RuntimeError("Graph build failure")
 
-        if not self.running:
+        if not (self.running or (self._deferred_start and self._deferred_start.built.is_set())):
             log.critical("Graph start failure")
             raise RuntimeError("Graph start failure")
 
+        if self._deferred_start:
+            when = self._deferred_start.at or "`start_graph` (POST /controls/start)"
+            log.info(f"Graph built, deferring start until {when}")
+
         # Revisit each module and connect to rest, if necessary
         active = [module for module in self.modules if not module.disable]
-        for module in active:
-            module.rest(web_app)
-
-        # When the spaday UI provider is active, let modules contribute to the UI too. This is a
-        # second pass so a module's `ui` can link to routes that any module mounted in `rest`.
-        if web_app.ui is not None:
+        self._mounting = True
+        try:
             for module in active:
-                module.ui(web_app.ui)
+                module.rest(web_app)
+
+            # When the spaday UI provider is active, let modules contribute to the UI too. This is a
+            # second pass so a module's `ui` can link to routes that any module mounted in `rest`.
+            if web_app.ui is not None:
+                for module in active:
+                    module.ui(web_app.ui)
+        finally:
+            self._mounting = False
 
         web_app._finalize()
 
         return web_app
+
+    def start_graph(self) -> None:
+        """Run a deferred graph now, instead of waiting for its `starttime`."""
+        if self._deferred_start is None:
+            raise GatewayException("Graph can only be started on request if it was deferred (`defer=True` or a `starttime`)")
+        if not self._deferred_start.release():
+            raise GatewayException("Graph has already been started or stopped")
+        log.warning("Starting graph on request")
+
+    def stop_graph(self) -> None:
+        """Stop the csp graph, or cancel a deferred graph that has not started yet.
+
+        Unless `shutdown_on_graph_exit` is `"always"`, the web application keeps serving.
+        A stopped graph cannot be started again.
+        """
+        if not isinstance(self.output, ThreadRunner) or not self.output.is_alive():
+            raise GatewayException("Graph is not running")
+        if self._deferred_start is not None and self._deferred_start.release(cancel=True):
+            log.warning("Cancelling deferred graph start on request")
+        else:
+            log.warning("Stopping graph on request")
+        self.output.stop_engine()
+
+    def _keep_serving(self) -> bool:
+        """Whether the web application should keep serving now that the csp thread is done."""
+        if self._shutdown_on_graph_exit == "always":
+            return False
+        if self._shutdown_on_graph_exit == "never":
+            return True
+        try:
+            self.output.join()
+        except RuntimeError:
+            # `join` re-raises any graph error as a RuntimeError
+            return False
+        return True
 
     def stop(self, **kwargs) -> Any:
         log.warning("Shutting down gateway...")
@@ -464,6 +618,10 @@ class Gateway(ChannelsFactory[GatewayChannels]):
             # nothing more to do
             return self.output
 
+        if self._deferred_start is not None:
+            # Unblock a deferred graph that is still waiting to start
+            self._deferred_start.release(cancel=True)
+
         if not wait and self.output.is_alive():
             # First, try to stop the CSP thread if its alive
             try:
@@ -478,7 +636,11 @@ class Gateway(ChannelsFactory[GatewayChannels]):
             ret = self.output.join(suppress=False)
         except Exception:
             log.exception("CSP exception detected:")
-            raise
+            if self._shutdown_on_graph_exit == "always":
+                raise
+            # The web application kept serving, so the graph may have failed long before this shutdown; finish it.
+            ret = None
+            user_initiated = False
 
         # Invoke shutdown for each of the modules in parallel
         # NOTE: Modules should shutdown independently of each other
@@ -500,6 +662,10 @@ class Gateway(ChannelsFactory[GatewayChannels]):
         log.warning("Shutting down webserver...")
 
         if ret is not None:
+            uvicorn_server = getattr(self.web_app, "_uvicorn_server", None)
+            if self._shutdown_on_graph_exit != "always" and uvicorn_server is not None:
+                # The web application outlives the graph, so its monitor will not stop it
+                uvicorn_server.should_exit = True
             # return value to caller
             log.warning("Returning value to user")
             return ret

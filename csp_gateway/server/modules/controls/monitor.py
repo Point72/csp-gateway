@@ -71,7 +71,7 @@ class MountProcessMonitor(GatewayModule):
             ]
             missing = (
                 WaCallout(variant="warning")
-                .text("No stats available. Mount MountControls(mount_stats=True) to populate this panel.")
+                .text("No stats available. Mount MountControls(mount_stats=True) to populate this panel, and check the graph is running.")
                 .compute("hidden", field("monitor.ok"))
             )
             return (
