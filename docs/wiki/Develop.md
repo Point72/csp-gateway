@@ -167,6 +167,16 @@ def dynamic_channels(self) -> Optional[Dict[str, Union[Type[GatewayStruct], Type
     """
 ```
 
+### Enum JSON serialization
+
+`GatewayStruct` writes typed enum fields as JSON member names: an `IntEnum` member `READY = 1`
+is sent as `"READY"`, not `1`. Existing numeric or string values are still accepted on input,
+as are member names. If a name matches another member's string value, the existing value wins.
+This applies to single records and batches, including typed containers and CSP NumPy enum arrays.
+
+Python-mode dumps keep their existing behavior. Explicit field, model, and `Annotated` serializers
+take precedence; untyped fields and ordinary Pydantic models keep their own serialization rules.
+
 ### Custom Struct Validators
 
 `GatewayStruct` can have **validators** attached to a struct type. They run automatically during pydantic validation — whenever a struct is deserialized from the REST `/send` endpoint, from `type_adapter().validate_python(...)`, from JSON snapshot replay, or from Kafka and filedrop ingestion — and for nested structs when a containing struct is validated. They do **not** run on native (non-pydantic) Python construction (`MyStruct(...)`).
