@@ -352,6 +352,10 @@ class MountWebSocketRoutes(GatewayModule):
         self._subscriptions.pop(uuid, None)
 
     async def websocket_handler(self, websocket: WebSocket):
+        if not self._app.gateway.running:
+            # Subscriptions made now would be dropped before the graph runs; 1013 asks the client to retry later
+            await websocket.close(code=1013, reason="The csp graph is not running")
+            return
         self.start_app()
         try:
             # connect to websocket

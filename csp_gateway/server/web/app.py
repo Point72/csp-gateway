@@ -12,7 +12,7 @@ from csp.impl.types.tstype import isTsType
 from fastapi import APIRouter, FastAPI, HTTPException, Request
 from fastapi.openapi.docs import get_redoc_html, get_swagger_ui_html
 from fastapi.openapi.utils import get_openapi
-from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel
 from starlette.middleware.cors import CORSMiddleware
@@ -21,6 +21,7 @@ from uvicorn.server import Server
 
 from csp_gateway.server.settings import Settings
 from csp_gateway.utils import (
+    EngineNotRunningException,
     enum_by_name,
     get_args,
     get_dict_basket_key_type,
@@ -127,6 +128,8 @@ class GatewayWebApp:
             root_path=root_path,
             lifespan=self._lifespan,
         )
+        # Routes backed by the csp graph are unavailable while it is not running (e.g. a deferred start)
+        self.app.add_exception_handler(EngineNotRunningException, self._engine_not_running)
         self.templates = Jinja2Templates(
             directory=os.path.join(os.path.dirname(__file__), "templates"),
         )
@@ -188,6 +191,9 @@ class GatewayWebApp:
         async def monitor_thread(thread=self.csp_thread):
             while True:
                 if not thread.is_alive():
+                    if self.gateway._keep_serving():
+                        self.logger.warning("Detected csp thread done, web server still running")
+                        return
                     self.logger.critical("Detected csp thread dead/done")
                     self._uvicorn_server.should_exit = True
                     return
@@ -208,6 +214,10 @@ class GatewayWebApp:
             self.gateway._shutdown(user_initiated=False)
             raise RuntimeError("Error during webserver startup")
         self._uvicorn_server.should_exit = True
+
+    @staticmethod
+    async def _engine_not_running(request: Request, exc: EngineNotRunningException) -> JSONResponse:
+        return JSONResponse(status_code=503, content={"detail": str(exc)})
 
     def check_control(self, key, value=None):
         return key in self._controls and self._controls[key](value)

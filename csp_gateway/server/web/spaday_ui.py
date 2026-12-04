@@ -282,6 +282,7 @@ class GatewayUI:
         self._regions: dict[Region, list[_Contribution]] = {}
         self._tabs: list[tuple[int, str, str, Any, bool]] = []
         self._tab_actions: dict[str, Any] = {}
+        self._settings_open_actions: list[Any] = []
         self._tab_dimensions: dict[str, dict[str, str]] = {}
         self._tab_placements: dict[str, dict[str, Any]] = {}
         self._store_seeds: dict[str, Any] = {"main_tab": ""}
@@ -432,6 +433,10 @@ class GatewayUI:
         button = WaButton(appearance=appearance, title=label).prop("data-tab", tab).on("click", Sequence(*actions))
         button = button.child(WaIcon(name=icon)) if icon else button.text(label).style(width="100%")
         return button
+
+    def on_settings_open(self, action: Any) -> None:
+        """Run `action` each time the settings drawer (`Region.DRAWER_RIGHT`) opens, e.g. to refresh what it shows."""
+        self._settings_open_actions.append(action)
 
     def seed_store(self, **fields: Any) -> None:
         """Seed initial values into the page's reactive signal store (merged across callers)."""
@@ -774,16 +779,22 @@ class GatewayUI:
         action = CallEndpoint("POST", self.url(url), result=_ACTION_RESULT)
         return WaButton(variant=variant).text(label).on("click", action).style(width="100%")
 
-    def confirm_button(self, label: str, url: str, *, variant: str = "danger") -> Any:
+    def confirm_button(self, label: str, url: str, *, variant: str = "danger", disabled: Any = None, then: Any = None) -> Any:
         """A full-width button that POSTs to `url` behind a modal confirm dialog.
 
         Returns a single component (a ``display:contents`` wrapper holding the button and its
-        dialog, which renders in the top layer), so it can be added to one region.
+        dialog, which renders in the top layer), so it can be added to one region. ``disabled`` is an
+        expression computing the button's disabled state, and ``then`` an action run after the POST.
         """
         # Digest rather than hash(): string hashing is salted per process, so the rendered id -- and
         # with it the whole page -- would change on every restart.
         dialog_id = f"gateway-confirm-{sha256(f'{label}:{url}'.encode()).hexdigest()[:8]}"
         button = WaButton(variant=variant).text(label).on("click", Toggle(by_id(dialog_id), "open")).style(width="100%")
+        if disabled is not None:
+            button = button.compute("disabled", disabled)
+        confirm = [CallEndpoint("POST", self.url(url), result=_ACTION_RESULT), Toggle(by_id(dialog_id), "open")]
+        if then is not None:
+            confirm.append(then)
         dialog = (
             WaDialog(label=f"Confirm {label}")
             .prop("id", dialog_id)
@@ -797,10 +808,7 @@ class GatewayUI:
                     .text(label)
                     .on(
                         "click",
-                        Sequence(
-                            CallEndpoint("POST", self.url(url), result=_ACTION_RESULT),
-                            Toggle(by_id(dialog_id), "open"),
-                        ),
+                        Sequence(*confirm),
                     )
                 )
             )
@@ -1113,12 +1121,11 @@ class GatewayUI:
         shell.add(Region.FOOTER_RIGHT, *footer_right)
 
         if right_drawer_items:
-            shell.add(
-                Region.DRAWER_RIGHT,
-                WaDrawer(label="Settings", placement="end", light_dismiss=True)
-                .prop("id", right_drawer_id)
-                .child(Column(*right_drawer_items, gap="0.6rem")),
-            )
+            drawer = WaDrawer(label="Settings", placement="end", light_dismiss=True).prop("id", right_drawer_id)
+            if self._settings_open_actions:
+                # `wa-show` bubbles up from dialogs inside the drawer too, so only react to the drawer's own
+                drawer = drawer.on("wa-show", If(eq(event_prop("target.id"), right_drawer_id), Sequence(*self._settings_open_actions)))
+            shell.add(Region.DRAWER_RIGHT, drawer.child(Column(*right_drawer_items, gap="0.6rem")))
         if overlay_items:
             shell.add(Region.OVERLAY, *overlay_items)
 

@@ -882,17 +882,25 @@ gateway:
 
 ```yaml
 modules:
-  mount_outputs:
-    _target_: csp_gateway.MountOutputsFolder
+  mount_controls:
+    _target_: csp_gateway.MountControls
+    mount_shutdown: True
+    mount_start: True
+    mount_stop: True
 ```
 
 ### Functionality
 
-This adds an additional top-level REST API group `controls`. By default, it contains 3 subroutes:
+This adds an additional top-level REST API group `controls`. By default, it contains 5 subroutes:
 
-- `heartbeat`: check if the `csp` graph is still alive and running
+- `heartbeat`: check if the `csp` graph is still alive and running. While it is not, returns `503` with `status` `waiting` (deferred, not started yet) or `stopped`
 - `stats`: collect some host information including cpu usage, memory usage, csp time, wall time, active threads, username, etc
 - `shutdown`: initiate a shutdown of the running server, used in the [_"Big Red Button"_](UI#Settings)
+- `start`: run a deferred graph now (see [Deferring the graph](Configuration#deferring-the-graph)); `409` if it is not waiting to start
+- `stop`: stop the `csp` graph, or cancel a deferred graph that has not started; `409` if it is not running. A stopped graph cannot be restarted.
+
+The `mount_heartbeat`, `mount_stats`, `mount_shutdown`, `mount_start`, and `mount_stop` flags (all `True` by default) turn each subroute on or off.
+In the UI, `start` and `stop` are buttons in the settings drawer, disabled according to the `heartbeat` status, which is refreshed whenever the drawer opens. Without `mount_heartbeat` they are always enabled.
 
 ## MountFieldRestRoutes
 
