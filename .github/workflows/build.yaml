@@ -159,6 +159,10 @@ jobs:
           token: ${{ secrets.CODECOV_TOKEN }}
         if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.11'
 
+      - name: Benchmark
+        run: make benchmark-quick
+        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.11'
+
   import:
     runs-on: ubuntu-latest
     needs: build

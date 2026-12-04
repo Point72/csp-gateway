@@ -127,7 +127,7 @@ def test_small_request_with_concurrent_last(benchmark, engine_delay):
     benchmark.extra_info.update(last_requests=sum(counts), elapsed_s=elapsed, last_requests_per_s=sum(counts) / elapsed)
 
 
-@pytest.mark.parametrize("count", [100_000, 200_000])
+@pytest.mark.parametrize("count", [100_000, pytest.param(200_000, marks=pytest.mark.slow)])
 @pytest.mark.benchmark(group="large-send-with-last-poller")
 def test_send_with_concurrent_last(benchmark, count):
     records = [
@@ -1220,9 +1220,9 @@ def test_engine_lag_fixture():
 
 @pytest.mark.parametrize(
     "update_hz, cpu_work_ms",
-    [pytest.param(0, 0.0, id="idle"), pytest.param(100, 1.0, id="light"), pytest.param(100, 5.0, id="moderate")],
+    [pytest.param(0, 0.0, id="idle"), pytest.param(100, 1.0, id="light"), pytest.param(100, 5.0, id="moderate", marks=pytest.mark.slow)],
 )
-@pytest.mark.parametrize("rows", [1, 1000], ids=["one-row", "1000-rows"])
+@pytest.mark.parametrize("rows", [pytest.param(1, id="one-row"), pytest.param(1000, id="1000-rows", marks=pytest.mark.slow)])
 @pytest.mark.benchmark(group="steady-updates-over-http")
 def test_last_with_steady_updates(benchmark, update_hz, cpu_work_ms, rows):
     duration = 1.0 if benchmark.disabled else 10.0
@@ -1303,16 +1303,16 @@ def test_last_with_steady_updates(benchmark, update_hz, cpu_work_ms, rows):
     )
 
 
-@pytest.mark.parametrize("changing_bursts", [False, True], ids=["static", "changing-bursts"])
-@pytest.mark.parametrize("cpu_work_ms", [1.0, 5.0], ids=["light", "moderate"])
+@pytest.mark.parametrize("changing_bursts", [pytest.param(False, id="static"), pytest.param(True, id="changing-bursts", marks=pytest.mark.slow)])
+@pytest.mark.parametrize("cpu_work_ms", [pytest.param(1.0, id="light"), pytest.param(5.0, id="moderate", marks=pytest.mark.slow)])
 @pytest.mark.parametrize(
     "bulk_limit, queue_limit, queue_timeout",
     [
         pytest.param(0, None, None, id="shared"),
-        pytest.param(1, None, None, id="bulk-1"),
-        pytest.param(2, None, None, id="bulk-2"),
-        pytest.param(1, 4, 0.5, id="queue-4-wait-500ms"),
-        pytest.param(1, 4, 1.5, id="queue-4-wait-1500ms"),
+        pytest.param(1, None, None, id="bulk-1", marks=pytest.mark.slow),
+        pytest.param(2, None, None, id="bulk-2", marks=pytest.mark.slow),
+        pytest.param(1, 4, 0.5, id="queue-4-wait-500ms", marks=pytest.mark.slow),
+        pytest.param(1, 4, 1.5, id="queue-4-wait-1500ms", marks=pytest.mark.slow),
     ],
 )
 @pytest.mark.benchmark(group="mixed-state-and-last-over-http")

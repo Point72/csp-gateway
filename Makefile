@@ -86,6 +86,25 @@ coverage: coverage-py  ## run all tests and collect test coverage
 # alias
 tests: test
 
+##############
+# BENCHMARKS #
+##############
+.PHONY: benchmark benchmark-quick benchmark-list benchmark-publish benchmark-view
+benchmark:  ## run benchmarks
+	python -m benched run
+
+benchmark-quick:  ## run the small benchmarks once each, without timing
+	python -m pytest csp_gateway/benchmarks --benchmark-disable -m "not slow"
+
+benchmark-list:  ## list collected benchmarks
+	python -m benched list
+
+benchmark-publish:  ## generate website of benchmark results
+	python -m benched report --format html --output build/benchmarks
+
+benchmark-view: benchmark-publish  ## view website of benchmark results
+	python -m benched serve build/benchmarks --port 8000 --open
+
 ###########
 # VERSION #
 ###########
