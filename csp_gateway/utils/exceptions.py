@@ -25,3 +25,7 @@ class _Controls(GatewayException):
 
 
 class EngineNotRunningException(GatewayException): ...
+
+
+class LookupConflict(GatewayException):
+    """A client's record has an id already registered for lookup to another record."""
