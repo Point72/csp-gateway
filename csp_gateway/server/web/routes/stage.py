@@ -60,9 +60,10 @@ def add_stage_routes(
         """
         try:
             staging_ids = _parse_staging_ids(id)
-            affected = request.app.gateway.channels.stage_add(field, struct=data, staging_ids=staging_ids)
+            owner = _owner(request, field)
+            affected = request.app.gateway.channels.stage_add(field, struct=data, staging_ids=staging_ids, owner=owner)
             # Return the affected stagings with their contents
-            result = request.app.gateway.channels.stage_lookup(field)
+            result = request.app.gateway.channels.stage_lookup(field, owner=owner)
             filtered = {sid: result.get(sid, []) for sid in affected}
             return _serialize_staging_result(filtered)
         except NoProviderException:
@@ -101,9 +102,10 @@ def add_stage_routes(
         """
         try:
             staging_ids = _parse_staging_ids(id)
-            affected = request.app.gateway.channels.stage_remove(field, struct=data, staging_ids=staging_ids)
+            owner = _owner(request, field)
+            affected = request.app.gateway.channels.stage_remove(field, struct=data, staging_ids=staging_ids, owner=owner)
             # Return affected staging IDs mapped to their remaining contents
-            result = request.app.gateway.channels.stage_lookup(field)
+            result = request.app.gateway.channels.stage_lookup(field, owner=owner)
             filtered = {sid: result.get(sid, []) for sid in affected}
             return _serialize_staging_result(filtered)
         except NoProviderException:
@@ -137,7 +139,7 @@ def add_stage_routes(
         """
         try:
             staging_ids = _parse_staging_ids(id)
-            released = request.app.gateway.channels.stage_release(field, staging_ids=staging_ids)
+            released = request.app.gateway.channels.stage_release(field, staging_ids=staging_ids, owner=_owner(request, field))
             return _serialize_staging_result(released)
         except NoProviderException:
             raise HTTPException(status_code=404, detail=f"Staging not enabled for channel: {field}")
@@ -169,7 +171,7 @@ def add_stage_routes(
         - id=<id>: check if specific staging exists
         """
         try:
-            return request.app.gateway.channels.stage_list(field, staging_id=id)
+            return request.app.gateway.channels.stage_list(field, staging_id=id, owner=_owner(request, field))
         except NoProviderException:
             raise HTTPException(status_code=404, detail=f"Staging not enabled for channel: {field}")
 
@@ -200,7 +202,7 @@ def add_stage_routes(
         - id=<id>: list contents of specific staging
         """
         try:
-            result = request.app.gateway.channels.stage_lookup(field, staging_id=id)
+            result = request.app.gateway.channels.stage_lookup(field, staging_id=id, owner=_owner(request, field))
             return _serialize_staging_result(result)
         except NoProviderException:
             raise HTTPException(status_code=404, detail=f"Staging not enabled for channel: {field}")
@@ -237,6 +239,14 @@ def add_stage_available_channels(
         if fields is not None:
             return sorted(name for name in all_staged if name in fields)
         return sorted(all_staged)
+
+
+def _owner(request: Request, field: str):
+    """Whose stagings this request sees and changes (see `Stage(owner=...)`); `403` without the identity needed."""
+    try:
+        return request.app.gateway.channels.stage_owner(field, getattr(request.state, "identity", None))
+    except PermissionError as e:
+        raise HTTPException(status_code=403, detail=str(e))
 
 
 def _parse_staging_ids(id_param: str | None) -> list[str] | None:

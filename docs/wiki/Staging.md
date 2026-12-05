@@ -27,6 +27,26 @@ channels.set_stage("orders")
 Both are equivalent, and enabling a channel twice is a no-op. `channels.staged_channels()` lists the
 channels that have staging enabled.
 
+### Owned stagings
+
+By default every caller shares a channel's stagings. `owner` gives each staging an owner instead, so a
+REST caller sees and changes only the stagings it created:
+
+```python
+orders: Annotated[ts[OrderStruct], Stage(owner="user", admin={"role": "admin"})] = None
+```
+
+`owner` is the identity key whose value owns a staging, and `admin` holds identity conditions (a value,
+or a list of accepted values, for each key) under which a caller sees and acts on every staging. The
+identity comes from the request, so owned stagings need an authentication middleware and an
+`AuthFilterMiddleware` to provide it; a request without one gets `403`.
+
+For an owner, "latest" means their latest staging, "all" means all of theirs, and naming someone
+else's staging behaves as an unknown id. The staging panel shows each viewer only their own. Python
+callers, and stagings driven from the graph, pass no owner (`channels.set_stage("orders", owner="user")`
+also works), and see every staging; to act as someone, pass `owner=channels.stage_owner(field, identity)`
+to the staging operations.
+
 ## Operations
 
 `struct` and `staging_ids` combine to select what is affected. The distinction between `None` (unset)
