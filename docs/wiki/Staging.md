@@ -27,6 +27,30 @@ channels.set_stage("orders")
 Both are equivalent, and enabling a channel twice is a no-op. `channels.staged_channels()` lists the
 channels that have staging enabled.
 
+### Restricting staging areas to their creator
+
+By default, all callers share a channel's staging areas. Set `owner` to restrict each staging area to
+the user who created it:
+
+```python
+orders: Annotated[ts[OrderStruct], Stage(owner="user", admin={"role": "admin"})] = None
+```
+
+`owner` is the identity key that identifies the user. A REST request then only sees and changes staging
+areas created by the same user. Requests for the latest staging area, or for all of them, apply to that
+user's areas only, and a request naming another user's area is handled as if the id did not exist.
+Users whose identity matches every key in `admin` see and change all staging areas; each value in
+`admin` is an accepted value or a list of accepted values. The staging panel lists only the current
+user's staging areas.
+
+The identity comes from the request, so this needs an authentication middleware and
+`AuthFilterMiddleware`. A request with no identity, or with one missing the `owner` key, is rejected
+with `403`.
+
+`channels.set_stage("orders", owner="user")` sets the same options. Python code, and `StagingRequest`
+ticks from the graph, pass no owner and see every staging area. To act for a user from Python, pass
+`owner=channels.stage_owner("orders", identity)` to the staging methods.
+
 ## Operations
 
 `struct` and `staging_ids` combine to select what is affected. The distinction between `None` (unset)

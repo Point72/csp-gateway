@@ -9,7 +9,8 @@ what is being staged (see ``GatewayChannels.get_stage_events``).
 """
 
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterator, MutableMapping
+from typing import Any
 
 import csp
 from csp import Enum, ts
@@ -99,10 +100,16 @@ class Stage:
 
     This is equivalent to calling ``channels.set_stage("orders")`` in the
     module's ``connect`` method.
+
+    ``owner`` is the identity key that identifies a user. When it is set, each staging area belongs to
+    the user who created it, and a REST request only sees and changes that user's areas. Users whose
+    identity matches every key in ``admin`` (an accepted value, or a list of them) see and change all
+    of them. See docs/wiki/Staging.md.
     """
 
-    def __init__(self) -> None:
-        pass
+    def __init__(self, owner: str | None = None, admin: dict[str, Any] | None = None) -> None:
+        self.owner = owner
+        self.admin = admin or {}
 
 
 class Staging(GatewayStruct):
@@ -118,6 +125,9 @@ class Staging(GatewayStruct):
     """
 
     items: list = []
+    #: The ``owner`` key's value for the user who created this area, on a channel staged with ``owner``;
+    #: None for an area created without one.
+    owner: object = None
 
     def add(self, struct) -> None:
         self.items.append(struct)
@@ -141,6 +151,49 @@ class Staging(GatewayStruct):
         return self.items[:]
 
 
+def _matches(actual: Any, expected: Any) -> bool:
+    """Whether an identity value matches an accepted value, or shares one with a list of them."""
+    actual = actual if isinstance(actual, (list, tuple, set)) else [actual]
+    expected = expected if isinstance(expected, (list, tuple, set)) else [expected]
+    return any(value in expected for value in actual if value is not None)
+
+
+class _AreasOfOwner(MutableMapping):
+    """The staging areas belonging to one owner, with changes made to the full set. With ``owner=None``
+    it holds every area."""
+
+    def __init__(self, areas: dict[str, Staging], owner: object) -> None:
+        self._areas = areas
+        self._owner = owner
+
+    def _owns(self, area: Staging) -> bool:
+        return self._owner is None or area.owner == self._owner
+
+    def __getitem__(self, sid: str) -> Staging:
+        area = self._areas[sid]
+        if not self._owns(area):
+            raise KeyError(sid)
+        return area
+
+    def __setitem__(self, sid: str, area: Staging) -> None:
+        self._areas[sid] = area
+
+    def __delitem__(self, sid: str) -> None:
+        self[sid]
+        del self._areas[sid]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter([sid for sid, area in self._areas.items() if self._owns(area)])
+
+    def __len__(self) -> int:
+        return sum(1 for _ in self)
+
+    def new(self) -> Staging:
+        area = Staging(owner=self._owner)
+        self._areas[area.id] = area
+        return area
+
+
 class _StageManager:
     """Manages multiple staging areas for a single channel.
 
@@ -155,6 +208,25 @@ class _StageManager:
         self._areas: dict[str, Staging] = {}
         self._on_event = on_event
         self._listeners: list[Callable[[list], None]] = []
+        # From `Stage(owner=..., admin=...)`
+        self.owner_key: str | None = None
+        self.admin: dict[str, Any] = {}
+
+    def owner_for(self, identity: dict[str, Any] | None) -> object:
+        """The owner for a caller with ``identity``: None, meaning all staging areas, if there is no
+        ``owner_key`` or the identity matches ``admin``, otherwise the identity's ``owner_key`` value.
+        Raises PermissionError if the identity has none."""
+        if self.owner_key is None:
+            return None
+        if identity and self.admin and all(_matches(identity.get(key), expected) for key, expected in self.admin.items()):
+            return None
+        owner = identity.get(self.owner_key) if identity else None
+        if owner is None:
+            raise PermissionError(f"Staging on this channel requires an identity with {self.owner_key!r}")
+        return owner
+
+    def _areas_of(self, owner: object) -> _AreasOfOwner:
+        return _AreasOfOwner(self._areas, owner)
 
     def add_listener(self, listener: Callable[[list], None]) -> None:
         """Also report deltas to ``listener``.
@@ -220,6 +292,7 @@ class _StageManager:
         self,
         struct: GatewayStruct | None = None,
         staging_ids: list[str] | None = None,
+        owner: object = None,
     ) -> list[str]:
         """Add a struct to staging area(s), reporting what changed.
 
@@ -230,7 +303,7 @@ class _StageManager:
         with self._lock:
             self._validate_identity(struct)
             before = self._snapshot()
-            affected = self._stage_add(struct, staging_ids)
+            affected = self._stage_add(struct, staging_ids, owner)
             events = self._diff(before)
             self._emit(events)
         return affected
@@ -239,6 +312,7 @@ class _StageManager:
         self,
         struct: GatewayStruct | None = None,
         staging_ids: list[str] | None = None,
+        owner: object = None,
     ) -> list[str]:
         """Remove struct(s) from staging area(s), reporting what changed.
 
@@ -249,7 +323,7 @@ class _StageManager:
         with self._lock:
             self._validate_identity(struct)
             before = self._snapshot()
-            affected = self._stage_remove(struct, staging_ids)
+            affected = self._stage_remove(struct, staging_ids, owner)
             events = self._diff(before)
             self._emit(events)
         return affected
@@ -257,13 +331,14 @@ class _StageManager:
     def stage_release(
         self,
         staging_ids: list[str] | None = None,
+        owner: object = None,
     ) -> dict[str, list[GatewayStruct]]:
         """Release staged structs, reporting one RELEASED event per staging.
 
         Returns a dict mapping staging_id -> list of released structs.
         """
         with self._lock:
-            released = self._stage_release(staging_ids)
+            released = self._stage_release(staging_ids, owner)
             self._emit([(StagingAction.RELEASED, sid, items) for sid, items in released.items()])
         return released
 
@@ -271,6 +346,7 @@ class _StageManager:
         self,
         struct: GatewayStruct | None = None,
         staging_ids: list[str] | None = None,
+        owner: object = None,
     ) -> list[str]:
         """Add a struct to staging area(s).
 
@@ -278,57 +354,54 @@ class _StageManager:
         See docs/wiki/Staging.md for the full semantics.
         """
         with self._lock:
+            areas = self._areas_of(owner)
             if struct is None and staging_ids is not None and len(staging_ids) > 0:
                 # None, [staging_id]: error
                 raise ValueError("Cannot specify staging_ids without a struct to add")
 
             if struct is None:
                 # None, None or None, []: create a new empty staging
-                area = Staging()
-                self._areas[area.id] = area
+                area = areas.new()
                 return [area.id]
 
             if staging_ids is None:
                 # struct, None: if staging exists, add to latest; else create new
-                if self._areas:
-                    latest_id = list(self._areas.keys())[-1]
-                    self._areas[latest_id].add(struct)
+                if areas:
+                    latest_id = list(areas.keys())[-1]
+                    areas[latest_id].add(struct)
                     return [latest_id]
                 else:
-                    area = Staging()
+                    area = areas.new()
                     area.add(struct)
-                    self._areas[area.id] = area
                     return [area.id]
 
             if len(staging_ids) == 0:
                 # struct, []: add to all existing, or create new if none
-                if self._areas:
+                if areas:
                     affected = []
-                    for sid, area in self._areas.items():
+                    for sid, area in areas.items():
                         # Add only if not already present
                         if not any(item.id == struct.id for item in area.items):
                             area.add(struct)
                             affected.append(sid)
                     if not affected:
                         # Already in all, create a new one
-                        area = Staging()
+                        area = areas.new()
                         area.add(struct)
-                        self._areas[area.id] = area
                         return [area.id]
                     return affected
                 else:
-                    area = Staging()
+                    area = areas.new()
                     area.add(struct)
-                    self._areas[area.id] = area
                     return [area.id]
 
             # struct, [staging_id, ...]: add to specified stagings
             for sid in staging_ids:
-                if sid not in self._areas:
+                if sid not in areas:
                     raise KeyError(f"Staging ID not found: {sid}")
             affected = []
             for sid in staging_ids:
-                self._areas[sid].add(struct)
+                areas[sid].add(struct)
                 affected.append(sid)
             return affected
 
@@ -336,6 +409,7 @@ class _StageManager:
         self,
         struct: GatewayStruct | None = None,
         staging_ids: list[str] | None = None,
+        owner: object = None,
     ) -> list[str]:
         """Remove struct(s) from staging area(s).
 
@@ -343,40 +417,41 @@ class _StageManager:
         See docs/wiki/Staging.md for the full semantics.
         """
         with self._lock:
+            areas = self._areas_of(owner)
             if struct is None and staging_ids is not None and len(staging_ids) == 0:
                 # None, []: clear all stagings
-                affected = list(self._areas.keys())
-                self._areas.clear()
+                affected = list(areas.keys())
+                areas.clear()
                 return affected
 
             if struct is None and staging_ids is None:
                 # None, None: clear latest staging
-                if not self._areas:
+                if not areas:
                     return []
-                latest_id = list(self._areas.keys())[-1]
-                del self._areas[latest_id]
+                latest_id = list(areas.keys())[-1]
+                del areas[latest_id]
                 return [latest_id]
 
             if struct is None and staging_ids is not None and len(staging_ids) > 0:
                 # None, [staging_id]: clear all structs from given staging
                 affected = []
                 for sid in staging_ids:
-                    if sid in self._areas:
-                        self._areas[sid].clear()
+                    if sid in areas:
+                        areas[sid].clear()
                         affected.append(sid)
                 return affected
 
             if struct is not None and staging_ids is None:
                 # struct, None: remove from latest staging containing it
-                for sid in reversed(list(self._areas.keys())):
-                    if self._areas[sid].remove(struct):
+                for sid in reversed(list(areas.keys())):
+                    if areas[sid].remove(struct):
                         return [sid]
                 return []
 
             if struct is not None and staging_ids is not None and len(staging_ids) == 0:
                 # struct, []: remove from all stagings
                 affected = []
-                for sid, area in self._areas.items():
+                for sid, area in areas.items():
                     if area.remove(struct):
                         affected.append(sid)
                 return affected
@@ -384,13 +459,14 @@ class _StageManager:
             # struct, [staging_id]: remove from specific staging
             affected = []
             for sid in staging_ids:
-                if sid in self._areas and self._areas[sid].remove(struct):
+                if sid in areas and areas[sid].remove(struct):
                     affected.append(sid)
             return affected
 
     def _stage_release(
         self,
         staging_ids: list[str] | None = None,
+        owner: object = None,
     ) -> dict[str, list[GatewayStruct]]:
         """Release staged structs.
 
@@ -398,36 +474,40 @@ class _StageManager:
         its contents ride the RELEASED event and the channel itself.
         """
         with self._lock:
+            areas = self._areas_of(owner)
             if staging_ids is None:
                 # Release all
                 released = {}
-                for sid, area in list(self._areas.items()):
+                for sid, area in list(areas.items()):
                     released[sid] = area.items[:]
-                self._areas.clear()
+                areas.clear()
                 return released
 
             released = {}
             for sid in staging_ids:
-                if sid in self._areas:
-                    released[sid] = self._areas[sid].items[:]
-                    del self._areas[sid]
+                if sid in areas:
+                    released[sid] = areas[sid].items[:]
+                    del areas[sid]
             return released
 
     def stage_list(
         self,
         staging_id: str | None = None,
+        owner: object = None,
     ) -> list[str]:
         """List staging IDs, or verify a specific one exists."""
         with self._lock:
+            areas = self._areas_of(owner)
             if staging_id is None:
-                return list(self._areas.keys())
-            if staging_id in self._areas:
+                return list(areas.keys())
+            if staging_id in areas:
                 return [staging_id]
             return []
 
     def stage_lookup(
         self,
         staging_id: str | None = None,
+        owner: object = None,
     ) -> dict[str, list[GatewayStruct]]:
         """Look up contents of pending staging area(s).
 
@@ -435,10 +515,11 @@ class _StageManager:
         were delivered on the channel and on the RELEASED event.
         """
         with self._lock:
+            areas = self._areas_of(owner)
             if staging_id is None:
-                return {sid: area.lookup() for sid, area in self._areas.items()}
-            if staging_id in self._areas:
-                return {staging_id: self._areas[staging_id].lookup()}
+                return {sid: area.lookup() for sid, area in areas.items()}
+            if staging_id in areas:
+                return {staging_id: areas[staging_id].lookup()}
             return {}
 
 
