@@ -308,6 +308,8 @@ Data can also be sent as a list:
 }
 ```
 
+As with `POST /send`, the server assigns each record's `id` and `timestamp`; any given in `data` are ignored.
+
 For dict basket channels, you **must** specify the key:
 
 ```json

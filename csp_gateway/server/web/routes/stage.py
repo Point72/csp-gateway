@@ -8,13 +8,14 @@ See docs/wiki/Staging.md for the full API specification.
 
 import json
 import logging
+from typing import Annotated
 
 from fastapi import APIRouter, Body, HTTPException, Query, Request
 from fastapi.responses import Response
 from pydantic import BaseModel
 
 from csp_gateway.utils import NoProviderException
-from csp_gateway.utils.struct.base import type_adapter_for
+from csp_gateway.utils.struct.base import incoming, register_lookup, type_adapter_for
 
 from ..utils import get_default_responses
 
@@ -48,7 +49,8 @@ def add_stage_routes(
     def stage_add(
         request: Request,
         id: str | None = Query(None, description="Comma-separated staging IDs to add to"),
-        data: model | None = Body(None),
+        # In `Annotated` rather than as the default, which would drop `incoming`'s validator
+        data: Annotated[incoming(model | None), Body()] = None,
     ):
         """Add a struct to staging area(s).
 
@@ -61,6 +63,7 @@ def add_stage_routes(
         try:
             staging_ids = _parse_staging_ids(id)
             affected = request.app.gateway.channels.stage_add(field, struct=data, staging_ids=staging_ids)
+            register_lookup(data)
             # Return the affected stagings with their contents
             result = request.app.gateway.channels.stage_lookup(field)
             filtered = {sid: result.get(sid, []) for sid in affected}
@@ -88,7 +91,8 @@ def add_stage_routes(
     def stage_remove(
         request: Request,
         id: str | None = Query(None, description="Comma-separated staging IDs to remove from"),
-        data: model | None = Body(None),
+        # Names a staged record by its id, so it keeps that id
+        data: Annotated[incoming(model | None, "key"), Body()] = None,
     ):
         """Remove struct(s) from staging area(s).
 

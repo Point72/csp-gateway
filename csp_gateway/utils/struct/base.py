@@ -3,7 +3,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Annotated, Any, ClassVar, Literal, Optional, Self, TypeVar
 
-from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationInfo, field_serializer, model_serializer, model_validator
+from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationInfo, WrapValidator, field_serializer, model_serializer, model_validator
 from pydantic_core import SchemaSerializer, core_schema
 
 from ..id_generator import get_counter
@@ -29,8 +29,11 @@ __all__ = (
     "ValidatorFn",
     "ValidatorMode",
     "global_lookup",
+    "incoming",
     "is_gateway_struct_like",
+    "register_lookup",
     "type_adapter_for",
+    "validate_incoming",
 )
 
 T = TypeVar("T")
@@ -47,12 +50,57 @@ _validator_registry_version = 0
 
 _CONSTRUCTION = "csp_gateway_construction"
 _FIELD_VALUES = "csp_gateway_field_values"
+# Validation context for records arriving from a client: `"new"` ones get a server-minted id and timestamp, and
+# `"key"` ones (naming an existing record) keep theirs. Neither is registered for lookup during validation.
+_INCOMING = "csp_gateway_incoming"
 
 # Core-schema metadata key marking a schema this class has already wrapped.
 _WRAPPED_MARKER = "csp_gateway_validated"
 
 # Serialization-context key asking the timestamp serializer to keep the stored offset.
 _PRESERVE_TZ = "csp_gateway_preserve_tz"
+
+
+def register_lookup(value: Any) -> None:
+    """Register `value` for lookup by id, with the structs nested in it, and any in a list or dict of them.
+
+    For records validated with `incoming`, which are not registered until the caller accepts them.
+    """
+    if isinstance(value, (list, tuple)):
+        for item in value:
+            register_lookup(item)
+    elif isinstance(value, dict):
+        for item in value.values():
+            register_lookup(item)
+    elif isinstance(value, GatewayLookupMixin):
+        value._register()
+        for name in type(value).model_fields:
+            register_lookup(getattr(value, name, None))
+
+
+_INCOMING_ADAPTERS: dict = {}
+
+
+def validate_incoming(typ: Any, value: Any, kind: Literal["new", "key"] = "new") -> Any:
+    """Validate a client's `value` as `typ`, as `incoming` does."""
+    adapter = _INCOMING_ADAPTERS.get(typ)
+    if adapter is None:
+        adapter = _INCOMING_ADAPTERS[typ] = TypeAdapter(typ)
+    return adapter.validate_python(value, context={_INCOMING: kind})
+
+
+def incoming(typ: Any, kind: Literal["new", "key"] = "new") -> Any:
+    """`typ` annotated to validate a client's request body without registering it for lookup.
+
+    `"new"` records (sends, stage adds) get a fresh server id and timestamp, whatever the client gave;
+    `"key"` records (naming one to remove) keep their id. Call `register_lookup` once a new record is accepted.
+    The JSON schema is that of `typ`.
+    """
+
+    def validate(value: Any, handler: Any) -> Any:
+        return validate_incoming(typ, value, kind)
+
+    return Annotated[typ, WrapValidator(validate)]
 
 
 def global_lookup(id: IdType, cls: type[T] | None = None) -> T | None:
@@ -93,6 +141,9 @@ class GatewayLookupMixin:
         if not isinstance(data, dict) or (isinstance(info.context, dict) and info.context.get(_FIELD_VALUES, False)):
             return data
         fields = cls.model_fields
+        if isinstance(info.context, dict) and info.context.get(_INCOMING) == "new":
+            # A client does not choose a new record's identity: its id could replace another record in lookup
+            data = {key: value for key, value in data.items() if key not in ("id", "timestamp")}
         missing = {}
         # Absent, not falsy: an explicit ``None`` is the caller saying "no value", and overwriting it
         # with a freshly minted one would lose that.
@@ -107,7 +158,11 @@ class GatewayLookupMixin:
 
     def model_post_init(self, context: Any, /) -> None:
         super().model_post_init(context)
-        if not (isinstance(context, dict) and context.get(_FIELD_VALUES, False)) and getattr(type(self), "_include_in_lookup", True):
+        if not (isinstance(context, dict) and (context.get(_FIELD_VALUES, False) or context.get(_INCOMING))):
+            self._register()
+
+    def _register(self) -> None:
+        if getattr(type(self), "_include_in_lookup", True):
             id = getattr(self, "id", None)
             if id is not None:
                 _global_registry[id] = self

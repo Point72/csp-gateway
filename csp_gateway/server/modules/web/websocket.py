@@ -22,6 +22,7 @@ from csp_gateway.server.web import (
     prepare_response,
 )
 from csp_gateway.utils import enum_by_name, is_gateway_struct_like
+from csp_gateway.utils.struct.base import register_lookup, validate_incoming
 
 log = getLogger(__name__)
 
@@ -324,12 +325,13 @@ class MountWebSocketRoutes(GatewayModule):
 
                 # do conversion in its own little try/except to avoid ambiguity
                 try:
-                    type_adapter = channel_type.type_adapter()
-                    datum = [type_adapter.validate_python(obj) for obj in msg_data]
+                    # A client does not choose a new record's id or timestamp
+                    datum = [validate_incoming(channel_type, obj) for obj in msg_data]
                 except Exception:
                     log.exception("Error during websocket data conversion")
                     return
 
+                register_lookup(datum)
                 try:
                     if is_list:
                         self._channels.send(channel, datum, key)
