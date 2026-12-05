@@ -127,14 +127,14 @@ class MountStagingPanel(GatewayModule):
         """Send the current staging snapshot to every connected viewer."""
         if self.handle is None:
             return
-        if self._owned(self.channels):
-            # Owned stagings (`Stage(owner=...)`) differ per viewer
+        if self._owner_channels(self.channels):
+            # With staging areas tied to users (`Stage(owner=...)`), each viewer sees a different set
             self.handle.publish(self._snapshot)
         else:
             self.handle.publish(self._snapshot())
 
-    def _owned(self, channels: GatewayChannels) -> list[str]:
-        """The selected channels whose stagings have owners."""
+    def _owner_channels(self, channels: GatewayChannels) -> list[str]:
+        """The selected channels whose staging areas belong to users."""
         owned = []
         for channel in self._selected(channels):
             try:
@@ -148,14 +148,14 @@ class MountStagingPanel(GatewayModule):
         return [channel for channel in channels.staged_channels() if channel in allowed]
 
     def _snapshot(self, identity: Any = None) -> "StagingState":
-        """The pending stagings `identity` may see, flattened into the shape the reactive tree renders."""
+        """The pending staging areas `identity` may see, flattened into the shape the reactive tree renders."""
         channels = self.channels
         areas = []
         for channel in self._selected(channels):
             try:
                 owner = channels.stage_owner(channel, identity)
             except PermissionError:
-                # Owned stagings, and no identity to own any
+                # The areas belong to users, and there is no identity to match
                 continue
             # `stage_list` is the pending-only view; `stage_lookup` alone would keep reporting stagings
             # that have already been released.

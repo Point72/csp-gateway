@@ -1248,7 +1248,7 @@ class Channels(BaseModel, metaclass=ChannelsMetaclass):
         Once staging is enabled, the channel gains stage_add/stage_remove/
         stage_release/stage_list/stage_lookup methods. On a ``ts[List[T]]`` channel each
         released staging ticks once with its items as the list; otherwise each released
-        item ticks on its own. ``owner`` and ``admin`` are as for ``Stage``.
+        item ticks on its own. ``owner`` and ``admin`` work as they do on ``Stage``.
 
         Must be called during module connect (before finalization).
         """
@@ -1318,10 +1318,10 @@ class Channels(BaseModel, metaclass=ChannelsMetaclass):
         apply_stage_requests(requests, self, field)
 
     def stage_owner(self, field: str, identity: dict[str, Any] | None) -> Any:
-        """The owner a caller with ``identity`` acts as on ``field``'s stagings, to pass as ``owner``.
+        """The ``owner`` to pass to the staging methods for a caller with ``identity`` on ``field``.
 
-        None (every staging) unless the channel has ``Stage(owner=...)`` and the identity does not match
-        its ``admin``. Raises PermissionError for an identity without the owner key.
+        None, meaning all staging areas, unless the channel was staged with ``owner`` and the identity
+        does not match its ``admin``. Raises PermissionError if the identity lacks the ``owner`` key.
         """
         if field not in self._stages:
             raise NoProviderException(f"No staging enabled for channel: {field}")

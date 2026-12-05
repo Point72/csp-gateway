@@ -242,7 +242,7 @@ def add_stage_available_channels(
 
 
 def _owner(request: Request, field: str):
-    """Whose stagings this request sees and changes (see `Stage(owner=...)`); `403` without the identity needed."""
+    """The owner to scope this request's staging calls to (see `Stage(owner=...)`); `403` if the request lacks the identity needed."""
     try:
         return request.app.gateway.channels.stage_owner(field, getattr(request.state, "identity", None))
     except PermissionError as e:

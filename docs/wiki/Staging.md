@@ -27,25 +27,29 @@ channels.set_stage("orders")
 Both are equivalent, and enabling a channel twice is a no-op. `channels.staged_channels()` lists the
 channels that have staging enabled.
 
-### Owned stagings
+### Restricting staging areas to their creator
 
-By default every caller shares a channel's stagings. `owner` gives each staging an owner instead, so a
-REST caller sees and changes only the stagings it created:
+By default, all callers share a channel's staging areas. Set `owner` to restrict each staging area to
+the user who created it:
 
 ```python
 orders: Annotated[ts[OrderStruct], Stage(owner="user", admin={"role": "admin"})] = None
 ```
 
-`owner` is the identity key whose value owns a staging, and `admin` holds identity conditions (a value,
-or a list of accepted values, for each key) under which a caller sees and acts on every staging. The
-identity comes from the request, so owned stagings need an authentication middleware and an
-`AuthFilterMiddleware` to provide it; a request without one gets `403`.
+`owner` is the identity key that identifies the user. A REST request then only sees and changes staging
+areas created by the same user. Requests for the latest staging area, or for all of them, apply to that
+user's areas only, and a request naming another user's area is handled as if the id did not exist.
+Users whose identity matches every key in `admin` see and change all staging areas; each value in
+`admin` is an accepted value or a list of accepted values. The staging panel lists only the current
+user's staging areas.
 
-For an owner, "latest" means their latest staging, "all" means all of theirs, and naming someone
-else's staging behaves as an unknown id. The staging panel shows each viewer only their own. Python
-callers, and stagings driven from the graph, pass no owner (`channels.set_stage("orders", owner="user")`
-also works), and see every staging; to act as someone, pass `owner=channels.stage_owner(field, identity)`
-to the staging operations.
+The identity comes from the request, so this needs an authentication middleware and
+`AuthFilterMiddleware`. A request with no identity, or with one missing the `owner` key, is rejected
+with `403`.
+
+`channels.set_stage("orders", owner="user")` sets the same options. Python code, and `StagingRequest`
+ticks from the graph, pass no owner and see every staging area. To act for a user from Python, pass
+`owner=channels.stage_owner("orders", identity)` to the staging methods.
 
 ## Operations
 

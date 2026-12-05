@@ -101,9 +101,10 @@ class Stage:
     This is equivalent to calling ``channels.set_stage("orders")`` in the
     module's ``connect`` method.
 
-    ``owner`` names the identity key whose value owns each staging, so REST callers see and change only
-    their own; identities matching every key of ``admin`` (a value, or a list of accepted values) see
-    all of them. See docs/wiki/Staging.md.
+    ``owner`` is the identity key that identifies a user. When it is set, each staging area belongs to
+    the user who created it, and a REST request only sees and changes that user's areas. Users whose
+    identity matches every key in ``admin`` (an accepted value, or a list of them) see and change all
+    of them. See docs/wiki/Staging.md.
     """
 
     def __init__(self, owner: str | None = None, admin: dict[str, Any] | None = None) -> None:
@@ -124,7 +125,8 @@ class Staging(GatewayStruct):
     """
 
     items: list = []
-    #: The owner's identity value, on a channel with ``Stage(owner=...)``; None when created unscoped.
+    #: The ``owner`` key's value for the user who created this area, on a channel staged with ``owner``;
+    #: None for an area created without one.
     owner: object = None
 
     def add(self, struct) -> None:
@@ -156,8 +158,9 @@ def _matches(actual: Any, expected: Any) -> bool:
     return any(value in expected for value in actual if value is not None)
 
 
-class _OwnedAreas(MutableMapping):
-    """The staging areas one owner sees, writing through to all of them. ``owner=None`` sees every one."""
+class _AreasOfOwner(MutableMapping):
+    """The staging areas belonging to one owner, with changes made to the full set. With ``owner=None``
+    it holds every area."""
 
     def __init__(self, areas: dict[str, Staging], owner: object) -> None:
         self._areas = areas
@@ -210,19 +213,20 @@ class _StageManager:
         self.admin: dict[str, Any] = {}
 
     def owner_for(self, identity: dict[str, Any] | None) -> object:
-        """The owner a caller with ``identity`` acts as: None (every staging) when stagings are not owned or
-        the identity matches ``admin``, else its ``owner_key`` value. Raises PermissionError without one."""
+        """The owner for a caller with ``identity``: None, meaning all staging areas, if there is no
+        ``owner_key`` or the identity matches ``admin``, otherwise the identity's ``owner_key`` value.
+        Raises PermissionError if the identity has none."""
         if self.owner_key is None:
             return None
         if identity and self.admin and all(_matches(identity.get(key), expected) for key, expected in self.admin.items()):
             return None
         owner = identity.get(self.owner_key) if identity else None
         if owner is None:
-            raise PermissionError(f"Owned stagings need an identity with {self.owner_key!r}")
+            raise PermissionError(f"Staging on this channel requires an identity with {self.owner_key!r}")
         return owner
 
-    def _owned(self, owner: object) -> _OwnedAreas:
-        return _OwnedAreas(self._areas, owner)
+    def _areas_of(self, owner: object) -> _AreasOfOwner:
+        return _AreasOfOwner(self._areas, owner)
 
     def add_listener(self, listener: Callable[[list], None]) -> None:
         """Also report deltas to ``listener``.
@@ -350,7 +354,7 @@ class _StageManager:
         See docs/wiki/Staging.md for the full semantics.
         """
         with self._lock:
-            areas = self._owned(owner)
+            areas = self._areas_of(owner)
             if struct is None and staging_ids is not None and len(staging_ids) > 0:
                 # None, [staging_id]: error
                 raise ValueError("Cannot specify staging_ids without a struct to add")
@@ -413,7 +417,7 @@ class _StageManager:
         See docs/wiki/Staging.md for the full semantics.
         """
         with self._lock:
-            areas = self._owned(owner)
+            areas = self._areas_of(owner)
             if struct is None and staging_ids is not None and len(staging_ids) == 0:
                 # None, []: clear all stagings
                 affected = list(areas.keys())
@@ -470,7 +474,7 @@ class _StageManager:
         its contents ride the RELEASED event and the channel itself.
         """
         with self._lock:
-            areas = self._owned(owner)
+            areas = self._areas_of(owner)
             if staging_ids is None:
                 # Release all
                 released = {}
@@ -493,7 +497,7 @@ class _StageManager:
     ) -> list[str]:
         """List staging IDs, or verify a specific one exists."""
         with self._lock:
-            areas = self._owned(owner)
+            areas = self._areas_of(owner)
             if staging_id is None:
                 return list(areas.keys())
             if staging_id in areas:
@@ -511,7 +515,7 @@ class _StageManager:
         were delivered on the channel and on the RELEASED event.
         """
         with self._lock:
-            areas = self._owned(owner)
+            areas = self._areas_of(owner)
             if staging_id is None:
                 return {sid: area.lookup() for sid, area in areas.items()}
             if staging_id in areas:
