@@ -22,6 +22,7 @@ from uvicorn.server import Server
 from csp_gateway.server.settings import Settings
 from csp_gateway.utils import (
     EngineNotRunningException,
+    LookupConflict,
     enum_by_name,
     get_args,
     get_dict_basket_key_type,
@@ -130,6 +131,8 @@ class GatewayWebApp:
         )
         # Routes backed by the csp graph are unavailable while it is not running (e.g. a deferred start)
         self.app.add_exception_handler(EngineNotRunningException, self._engine_not_running)
+        # A client sent a record whose id another record already has
+        self.app.add_exception_handler(LookupConflict, self._lookup_conflict)
         self.templates = Jinja2Templates(
             directory=os.path.join(os.path.dirname(__file__), "templates"),
         )
@@ -218,6 +221,10 @@ class GatewayWebApp:
     @staticmethod
     async def _engine_not_running(request: Request, exc: EngineNotRunningException) -> JSONResponse:
         return JSONResponse(status_code=503, content={"detail": str(exc)})
+
+    @staticmethod
+    async def _lookup_conflict(request: Request, exc: LookupConflict) -> JSONResponse:
+        return JSONResponse(status_code=409, content={"detail": str(exc)})
 
     def check_control(self, key, value=None):
         return key in self._controls and self._controls[key](value)
