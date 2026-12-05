@@ -308,7 +308,7 @@ Data can also be sent as a list:
 }
 ```
 
-As with `POST /send`, the server assigns each record's `id` and `timestamp`; any given in `data` are ignored.
+As with `POST /send`, a record keeps any `id` it is given, but a send whose `id` is already in lookup for another record is dropped (`POST /send` returns `409`). Records are registered for lookup only once sent.
 
 For dict basket channels, you **must** specify the key:
 

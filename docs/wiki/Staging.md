@@ -98,9 +98,10 @@ it empty (`?id=`) is the empty-list case.
 A validator rejecting a staged struct surfaces as a `422`; see
 [Develop](Develop#Custom-Struct-Validators).
 
-An item with a missing, null, or unhashable `id` returns `400` without changing staging. A
-`GatewayStruct` added over REST always gets a server-assigned `id` and `timestamp`, whatever the body
-says, and the response carries them; a `DELETE` body names the staged struct to remove by that `id`.
+An item with a missing, null, or unhashable `id` returns `400` without changing staging. A struct
+whose `id` is already in lookup for another record returns `409`. A staged struct is registered for
+lookup only once it is added; a `DELETE` body names the staged struct to remove by its `id`, and is
+never registered.
 
 ## Observing staging from the graph
 

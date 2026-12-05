@@ -107,6 +107,7 @@ def plain_stage_client(free_port, received_orders):
         ("unkeyed", {"symbol": "AAPL"}),
         ("orders", {"id": None, "symbol": "AAPL"}),
         ("orders", {"id": [], "symbol": "AAPL"}),
+        ("gateway_orders", {"id": None, "symbol": "AAPL"}),
     ],
 )
 def test_invalid_identity_returns_400_without_storing_items(plain_stage_client, channel, payload):
@@ -124,13 +125,6 @@ def test_invalid_identity_returns_400_without_storing_items(plain_stage_client, 
     response = client.request("DELETE", f"{route}?id={staging_id}", json=payload)
     assert response.status_code == 400
     assert client.put(route).json() == {staging_id: []}
-
-
-def test_gateway_struct_gets_server_id(plain_stage_client):
-    # The server assigns a staged GatewayStruct's id, so a client's null id cannot leave it without one
-    added = plain_stage_client.post("/api/v1/stage/gateway_orders", json={"id": None, "symbol": "AAPL"})
-    assert added.status_code == 200
-    assert [record["id"] for records in added.json().values() for record in records] != [None]
 
 
 def test_plain_model_stage_routes_full_lifecycle(plain_stage_client, received_orders):

@@ -21,8 +21,8 @@ from csp_gateway.server.web import (
     get_default_responses,
     prepare_response,
 )
-from csp_gateway.utils import enum_by_name, is_gateway_struct_like
-from csp_gateway.utils.struct.base import register_lookup, validate_incoming
+from csp_gateway.utils import LookupConflict, enum_by_name, is_gateway_struct_like
+from csp_gateway.utils.struct.base import claim_lookup, validate_incoming
 
 log = getLogger(__name__)
 
@@ -325,19 +325,22 @@ class MountWebSocketRoutes(GatewayModule):
 
                 # do conversion in its own little try/except to avoid ambiguity
                 try:
-                    # A client does not choose a new record's id or timestamp
+                    # Not registered for lookup until sent
                     datum = [validate_incoming(channel_type, obj) for obj in msg_data]
                 except Exception:
                     log.exception("Error during websocket data conversion")
                     return
 
-                register_lookup(datum)
                 try:
-                    if is_list:
-                        self._channels.send(channel, datum, key)
-                    else:
-                        for obj in datum:
-                            self._channels.send(channel, obj, key)
+                    with claim_lookup(datum):
+                        if is_list:
+                            self._channels.send(channel, datum, key)
+                        else:
+                            for obj in datum:
+                                self._channels.send(channel, obj, key)
+                except LookupConflict as e:
+                    log.warning(f"Rejected websocket send to {channel}: {e}")
+                    return
                 except Exception:
                     log.exception("Error during websocket data send to CSP")
                     return

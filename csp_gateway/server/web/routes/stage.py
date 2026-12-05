@@ -15,7 +15,7 @@ from fastapi.responses import Response
 from pydantic import BaseModel
 
 from csp_gateway.utils import NoProviderException
-from csp_gateway.utils.struct.base import incoming, register_lookup, type_adapter_for
+from csp_gateway.utils.struct.base import claim_lookup, incoming, type_adapter_for
 
 from ..utils import get_default_responses
 
@@ -62,8 +62,9 @@ def add_stage_routes(
         """
         try:
             staging_ids = _parse_staging_ids(id)
-            affected = request.app.gateway.channels.stage_add(field, struct=data, staging_ids=staging_ids)
-            register_lookup(data)
+            # Registered for lookup only if staged; an id in use is a 409
+            with claim_lookup(data):
+                affected = request.app.gateway.channels.stage_add(field, struct=data, staging_ids=staging_ids)
             # Return the affected stagings with their contents
             result = request.app.gateway.channels.stage_lookup(field)
             filtered = {sid: result.get(sid, []) for sid in affected}
@@ -91,8 +92,8 @@ def add_stage_routes(
     def stage_remove(
         request: Request,
         id: str | None = Query(None, description="Comma-separated staging IDs to remove from"),
-        # Names a staged record by its id, so it keeps that id
-        data: Annotated[incoming(model | None, "key"), Body()] = None,
+        # Names a staged record by its id, so it is never registered for lookup
+        data: Annotated[incoming(model | None), Body()] = None,
     ):
         """Remove struct(s) from staging area(s).
 
