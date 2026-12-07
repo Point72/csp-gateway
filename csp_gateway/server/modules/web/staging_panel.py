@@ -125,22 +125,42 @@ class MountStagingPanel(GatewayModule):
 
     def republish(self) -> None:
         """Send the current staging snapshot to every connected viewer."""
-        if self.handle is not None:
+        if self.handle is None:
+            return
+        if self._owner_channels(self.channels):
+            # With staging areas tied to users (`Stage(owner=...)`), each viewer sees a different set
+            self.handle.publish(self._snapshot)
+        else:
             self.handle.publish(self._snapshot())
+
+    def _owner_channels(self, channels: GatewayChannels) -> list[str]:
+        """The selected channels whose staging areas belong to users."""
+        owned = []
+        for channel in self._selected(channels):
+            try:
+                channels.stage_owner(channel, None)
+            except PermissionError:
+                owned.append(channel)
+        return owned
 
     def _selected(self, channels: GatewayChannels) -> list[str]:
         allowed = set(self.mount_staging.select_from(channels))
         return [channel for channel in channels.staged_channels() if channel in allowed]
 
-    def _snapshot(self) -> "StagingState":
-        """The pending stagings, flattened into the shape the reactive tree renders."""
+    def _snapshot(self, identity: Any = None) -> "StagingState":
+        """The pending staging areas `identity` may see, flattened into the shape the reactive tree renders."""
         channels = self.channels
         areas = []
         for channel in self._selected(channels):
+            try:
+                owner = channels.stage_owner(channel, identity)
+            except PermissionError:
+                # The areas belong to users, and there is no identity to match
+                continue
             # `stage_list` is the pending-only view; `stage_lookup` alone would keep reporting stagings
             # that have already been released.
-            for staging_id in channels.stage_list(channel):
-                records = channels.stage_lookup(channel, staging_id).get(staging_id, [])
+            for staging_id in channels.stage_list(channel, owner=owner):
+                records = channels.stage_lookup(channel, staging_id, owner=owner).get(staging_id, [])
                 shown = records[: self.max_records]
                 columns = self._columns(shown)
                 areas.append(

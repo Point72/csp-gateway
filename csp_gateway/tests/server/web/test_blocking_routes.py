@@ -69,21 +69,24 @@ class _Channels:
         self._park()
         self.sent.append(value)
 
-    def stage_add(self, field: str, struct=None, staging_ids=None):
+    def stage_owner(self, field: str, identity=None):
+        return None
+
+    def stage_add(self, field: str, struct=None, staging_ids=None, owner=None):
         self._park()
         return ["one"]
 
     stage_remove = stage_add
 
-    def stage_list(self, field: str, staging_id=None):
+    def stage_list(self, field: str, staging_id=None, owner=None):
         self._park()
         return ["one"]
 
-    def stage_lookup(self, field: str, staging_id=None):
+    def stage_lookup(self, field: str, staging_id=None, owner=None):
         self._park()
         return {"one": [self.record_values]}
 
-    def stage_release(self, field: str, staging_ids=None):
+    def stage_release(self, field: str, staging_ids=None, owner=None):
         return self.stage_lookup(field)
 
 
