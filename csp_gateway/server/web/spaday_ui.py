@@ -1252,6 +1252,7 @@ class GatewayUI:
         fields: Iterable[dict[str, str]] = (),
         method: str = "get",
         submit: str = "Login",
+        links: Iterable[tuple[str, str]] = (),
     ) -> str:
         """The markup for a public auth page -- a login or logout form.
 
@@ -1270,7 +1271,8 @@ class GatewayUI:
 
         The middlewares describe their form rather than building it, so they stay free of any
         spaday import: `fields` entries are `WaInput` props (``name``, and optionally ``type``,
-        ``placeholder``, ``label``, ``autocomplete``).
+        ``placeholder``, ``label``, ``autocomplete``). `links` are (label, URL) pairs shown as buttons
+        below the form, such as a single sign-on page.
         """
         root = getattr(self._settings, "ROOT_PATH", "") or ""
         inputs: list[Any] = []
@@ -1297,6 +1299,7 @@ class GatewayUI:
                     # Carries ROOT_PATH like every other link the UI emits, for a gateway behind a proxy.
                     action=f"{root}{action}",
                 ),
+                *(WaButton(label).prop("href", f"{root}{href}") for label, href in links),
                 gap="0.75rem",
             )
             .classes("gateway-auth")

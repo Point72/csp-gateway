@@ -21,6 +21,9 @@
                 <input type="password" name="{{ api_key_name }}" id="{{ api_key_name }}" placeholder="API Key...">
                 <input type="submit" value="Login">
             </form>
+            {% for label, href in login_links | default([]) %}
+            <a href="{{ request.scope.get('root_path', '') }}{{ href }}">{{ label }}</a>
+            {% endfor %}
         </div>
     </body>
 </html>

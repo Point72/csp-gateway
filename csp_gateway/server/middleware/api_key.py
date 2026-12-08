@@ -96,11 +96,12 @@ class MountAPIKeyMiddleware(AuthenticationMiddleware):
         """Setup public routes, middleware, and exception handler. Shared by subclasses."""
         public_router: APIRouter = app.get_router("public")
         login_page, logout_page = self._auth_pages(app)
+        login_links = self._login_links(app)
 
         def _login_html(request: Request) -> HTMLResponse:
             if login_page is not None:
                 return HTMLResponse(login_page)
-            return app.templates.TemplateResponse(request, "login.html.j2", context={"api_key_name": self.api_key_name})
+            return app.templates.TemplateResponse(request, "login.html.j2", context={"api_key_name": self.api_key_name, "login_links": login_links})
 
         @public_router.get("/login", response_class=HTMLResponse, include_in_schema=False)
         async def get_login_page(token: str = "", request: Request = None):
@@ -137,10 +138,15 @@ class MountAPIKeyMiddleware(AuthenticationMiddleware):
                 "login.html.j2",
                 context={
                     "api_key_name": self.api_key_name,
+                    "login_links": login_links,
                     "status_code": 403,
                     "detail": self.unauthorized_status_message,
                 },
             )
+
+    def _login_links(self, app: GatewayWebApp) -> list[tuple[str, str]]:
+        """Other ways to sign in, as (label, root-relative URL) pairs shown on the login page."""
+        return []
 
     def _auth_pages(self, app: GatewayWebApp) -> tuple[str | None, str | None]:
         """The spaday login and logout markup, or a pair of Nones when the legacy templates are in play."""
@@ -150,6 +156,7 @@ class MountAPIKeyMiddleware(AuthenticationMiddleware):
             title="Login",
             action=app.api_path("/auth/login"),
             fields=[{"name": self.api_key_name, "type": "password", "placeholder": "API Key..."}],
+            links=self._login_links(app),
         )
         logout = app.ui.mount_auth_page(
             title="Logout",
