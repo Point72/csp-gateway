@@ -30,6 +30,12 @@
     - [Server](#server-1)
   - [Credential Sources](#credential-sources)
   - [Authentication Flow](#authentication-flow)
+- [MountPrincipalMiddleware](#mountprincipalmiddleware)
+  - [Principal Store](#principal-store)
+  - [Credentials and Sessions](#credentials-and-sessions)
+  - [Single Sign-On](#single-sign-on)
+  - [Principal Identity](#principal-identity)
+  - [Managing API Keys](#managing-api-keys)
 - [AuthFilterMiddleware](#authfiltermiddleware)
   - [Multiple Authentication Middlewares](#multiple-authentication-middlewares)
   - [Configuration](#configuration-9)
@@ -450,6 +456,139 @@ When a valid API key is provided:
 1. The UUID is set as a cookie for subsequent requests
 1. On logout, the UUID is removed from the identity store
 
+## MountPrincipalMiddleware
+
+`MountPrincipalMiddleware` authenticates each request as a principal: a person or a service account
+from a `PrincipalStore`. Each principal can hold any number of API keys, and the store keeps only a
+SHA-256 hash of each key. Routes can read the principal from `request.state.principal` and its
+identity dict from `request.state.identity`, which `AuthFilterMiddleware` and `Stage(owner=...)` use.
+
+People can also sign in through an OIDC provider, which starts the same kind of session as an API
+key login (see [Single Sign-On](#single-sign-on)).
+
+### Principal Store
+
+```yaml
+modules:
+  mount_principal_middleware:
+    _target_: csp_gateway.MountPrincipalMiddleware
+    api_key_timeout: 12:00:00  # Session lifetime
+    store:
+      _target_: csp_gateway.PrincipalStore
+      path: /var/lib/my-gateway/principals.json  # Optional, for principals and keys added at runtime
+      principals:
+        - id: alice
+          name: Alice
+          groups: [ops]
+          attributes:
+            user: alice
+        - id: deploy-bot
+          kind: service
+      api_keys:
+        - principal_id: deploy-bot
+          name: ci
+          token: ${oc.env:DEPLOY_BOT_KEY}
+```
+
+Principals and keys listed in configuration cannot be removed, revoked, or rotated at runtime. A
+`token` given in configuration is hashed when the store loads and is never written anywhere. Entries
+added at runtime are kept in memory, and in the JSON file at `path` when it is set. The file holds
+hashes only and is written with mode `0600`. Keys added at runtime can belong to principals from
+configuration. A principal in the file whose id is already defined in configuration, or that lists an
+OIDC subject already linked to another principal, is ignored with a warning, together with its keys.
+Ignored entries are dropped from the file the next time the store writes it.
+
+### Credentials and Sessions
+
+A request authenticates with, in order of precedence:
+
+1. **Cookie**: a session cookie (default name: `token`) set by `/auth/login` or by
+   [single sign-on](#single-sign-on)
+1. **Query parameter**: `?token=your-api-key`
+1. **Header**: `token: your-api-key`
+
+`GET /auth/login?token=your-api-key` creates a session and sets its id as the cookie. The session lasts
+`api_key_timeout` and ends early if its key is revoked, expires, or its principal is removed. Keys
+sent in the query string or a header do not create sessions. `GET /auth/logout` ends the session.
+
+### Single Sign-On
+
+Set `oidc` to let people sign in with the deployment's OIDC provider:
+
+```yaml
+modules:
+  mount_principal_middleware:
+    _target_: csp_gateway.MountPrincipalMiddleware
+    oidc:
+      _target_: csp_gateway.OidcLogin
+      issuer: https://auth.example.com
+      client_id: my-gateway
+      client_secret: ${oc.env:OIDC_CLIENT_SECRET}
+      groups_claim: groups  # Optional
+    store:
+      _target_: csp_gateway.PrincipalStore
+      principals:
+        - id: alice
+          oidc_subjects:
+            - issuer: https://auth.example.com
+              subject: 3f2b6c1e-9d8a-4e57-b0c1-2a7d5e6f8a90
+```
+
+The login page then shows a "Sign in with SSO" button, which goes to `/login/oidc`. The gateway uses
+the authorization code flow with PKCE, and reads the user's claims from the provider's userinfo
+endpoint. Register `/login/oidc/callback` as the redirect URI with the provider. Behind a proxy that
+changes the scheme, host, or path, set `oidc.redirect_uri` to the external URL of that route.
+Endpoints are read from the issuer's discovery document unless `authorize_url`, `token_url`, or
+`userinfo_url` are set. `issuer` must match the `issuer` in that document exactly, including any
+trailing slash; otherwise sign-in answers 503 and the gateway logs the mismatch.
+
+A user signs in as the principal whose `oidc_subjects` lists the provider's `issuer` (the same string
+as `oidc.issuer`) and the user's `sub` claim. Each subject can be linked to only one principal. When
+an unlinked user signs in, the gateway logs the issuer and subject at INFO level and refuses the
+sign-in, so an administrator can add the link. With `oidc.create_principals: true`, the gateway
+creates a principal for the user instead, using the `oidc.id_claim` claim (default `sub`) as its id
+and the `name` claim as its name. Choose a claim that the provider assigns and users cannot change,
+since rules in `AuthFilterMiddleware` and `Stage(owner=...)` match on the id. If that id already
+belongs to another principal, the sign-in is refused. Every signed-in principal can use the
+gateway's routes, so turn this on only when everyone who can sign in to the provider should have
+access, or restrict what principals can see with `AuthFilterMiddleware`. A removed principal is
+created again the next time its user signs in.
+
+A session started through single sign-on lasts `api_key_timeout`, and ends early when its subject is
+no longer linked to a principal.
+
+When `groups_claim` is set, the groups in that claim are added to the principal's `groups` for the
+session. They are not written to the store.
+
+### Principal Identity
+
+`GET /auth/whoami` returns the caller's identity dict: the principal's `attributes`, plus `id`, `kind`,
+`name`, and `groups`, which take precedence over attributes of the same name. It never includes keys
+or hashes. Use `id` (or an attribute such as `user`) as the field for `AuthFilterMiddleware` and
+`Stage(owner=...)`:
+
+```python
+orders: Annotated[ts[Order], Stage(owner="id")] = None
+```
+
+### Managing API Keys
+
+The store's methods manage principals and keys at runtime:
+
+```python
+store = middleware.store
+store.add_principal(Principal(id="alerts", kind="service"))
+key, token = store.create_key("alerts", name="prod")  # token is returned only here
+new_key, new_token = store.rotate_key(key.key_id)  # revokes the old key
+store.revoke_key(new_key.key_id)
+store.keys_for("alerts")  # every key, including revoked ones
+```
+
+Generated keys start with `cgw_`. `key_id` is a public identifier that is safe to show and log.
+`rotate_key` refuses a key that is already revoked or expired. An `expires` time without a timezone
+is read as UTC. If a change cannot be written to `path`, it is undone and the error is raised. The
+exceptions are `revoke_key` and `remove_principal`, which stay in effect in memory.
+
 ## AuthFilterMiddleware
 
 `AuthFilterMiddleware` is a `GatewayModule` that filters REST API and WebSocket responses based on the authenticated user's identity. When a struct has an attribute matching an identity field (e.g., "user"), only records where that attribute matches the authenticated user's value are returned.
@@ -458,6 +597,7 @@ This middleware is designed to work with any authentication middleware that impl
 
 - `MountExternalAPIKeyMiddleware`
 - `MountOAuth2Middleware`
+- `MountPrincipalMiddleware`
 - `MountSimpleAuthMiddleware`
 
 ### Multiple Authentication Middlewares
