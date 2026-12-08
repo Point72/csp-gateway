@@ -18,7 +18,7 @@ from csp_gateway import (
     GatewayStruct,
     State,
 )
-from csp_gateway.server.gateway.csp.stage import Stage, Staging, StagingAction, StagingEvent, StagingRequest, _StageManager
+from csp_gateway.server.gateway.csp.stage import Stage, Staging, StagingAction, StagingEvent, StagingRequest, _StageManager, apply_stage_requests
 from csp_gateway.testing import GatewayTestHarness
 from csp_gateway.utils import NoProviderException
 
@@ -828,6 +828,82 @@ class TestStagingRequests:
             assert [s.symbol for s in staged] == ["AAPL", "GOOG"]
         finally:
             gateway.stop()
+
+    def test_release_request_without_ids_releases_every_staging(self):
+        from csp_gateway import GatewaySettings
+
+        events = []
+
+        class RequestChannels(GatewayChannels):
+            orders: ts[OrderStruct] = None
+
+        class Requester(GatewayModule):
+            def connect(self, channels: RequestChannels) -> None:
+                channels.set_channel("orders", csp.null_ts(OrderStruct))
+                channels.set_stage("orders")
+                requests = csp.curve(
+                    StagingRequest,
+                    [
+                        (timedelta(seconds=0.1), StagingRequest(action=StagingAction.CREATED)),
+                        (timedelta(seconds=0.2), StagingRequest(action=StagingAction.CREATED)),
+                        (timedelta(seconds=0.3), StagingRequest(action=StagingAction.RELEASED)),
+                    ],
+                )
+                channels.set_stage_requests("orders", requests)
+                channels.add_stage_listener("orders", events.extend)
+
+        class RequestGateway(Gateway):
+            channels_model: type[Channels] = RequestChannels  # type: ignore[assignment]
+
+        gateway = RequestGateway(
+            modules=[Requester()],
+            channels=RequestChannels(),
+            settings=GatewaySettings(PORT=_free_port()),
+        )
+        gateway.start(rest=True, _in_test=True)
+        try:
+            _wait_for(lambda: sum(action == StagingAction.RELEASED for action, _, _ in events) == 2)
+            assert gateway.channels.stage_list("orders") == []
+        finally:
+            gateway.stop()
+
+    def test_unset_ids_reach_channels_as_none_and_empty_list_as_all(self):
+        class RecordingChannels:
+            def __init__(self):
+                self.calls = []
+
+            def stage_add(self, field, struct, staging_ids):
+                self.calls.append(("add", staging_ids))
+
+            def stage_remove(self, field, struct, staging_ids):
+                self.calls.append(("remove", staging_ids))
+
+            def stage_release(self, field, staging_ids):
+                self.calls.append(("release", staging_ids))
+
+        order = OrderStruct(symbol="AAPL")
+        cases = [
+            (StagingAction.CREATED, [], "add"),
+            (StagingAction.ADDED, [order], "add"),
+            (StagingAction.REMOVED, [order], "remove"),
+            (StagingAction.REMOVED, [], "remove"),
+            (StagingAction.RELEASED, [], "release"),
+        ]
+        for action, items, method in cases:
+            for request, expected in (
+                (StagingRequest(action=action, items=items), None),
+                (StagingRequest(action=action, items=items, staging_ids=[]), []),
+            ):
+                channels = RecordingChannels()
+                csp.run(
+                    apply_stage_requests,
+                    csp.const(request),
+                    channels,
+                    "orders",
+                    starttime=datetime(2020, 1, 1),
+                    endtime=timedelta(seconds=1),
+                )
+                assert channels.calls == [(method, expected)], (action, items, expected)
 
     def test_requests_require_staging_to_be_enabled(self):
         from csp_gateway import GatewaySettings
