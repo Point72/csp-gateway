@@ -36,13 +36,18 @@ class StagingAction(Enum):
     ADDED = 1
     REMOVED = 2
     RELEASED = 3
+    REJECTED = 4
 
 
 class StagingEvent(GatewayStruct):
     """One staging mutation, as ticked on a channel's staging event stream.
 
     ``CREATED`` and a whole-staging ``REMOVED`` carry no items; ``ADDED``/``REMOVED`` carry the single
-    record involved, and ``RELEASED`` carries everything the staging released.
+    record involved, and ``RELEASED``/``REJECTED`` carry everything the staging held.
+
+    ``principal`` is the id of the principal whose request caused the event: the submitter for ``ADDED``,
+    the approver for ``RELEASED`` and ``REJECTED``. It is empty for changes made without one, such as from
+    Python or the graph. ``timestamp`` is when the event happened.
 
     ``items`` uses ``list`` (untyped) for the same reason ``Staging.items`` does.
     """
@@ -51,14 +56,15 @@ class StagingEvent(GatewayStruct):
     staging_id: str = ""
     action: StagingAction = StagingAction.CREATED
     items: list = []
+    principal: str = ""
 
 
 class StagingRequest(GatewayStruct):
     """A request to mutate a staging area, tickable by a module.
 
     The same actions the REST API exposes: ``CREATED`` opens an empty staging, ``ADDED``/``REMOVED``
-    stage or unstage each of ``items``, and ``RELEASED`` releases. A ``REMOVED`` with no ``items``
-    clears rather than unstaging a particular record.
+    stage or unstage each of ``items``, ``RELEASED`` releases, and ``REJECTED`` drops staging areas without
+    releasing them. A ``REMOVED`` with no ``items`` clears rather than unstaging a particular record.
 
     Leaving ``staging_ids`` unset means "no ids" (the API's ``None``: latest, or a new staging); setting
     it to an empty list means "all" -- the same distinction the REST layer draws.
@@ -77,6 +83,8 @@ def apply_stage_requests(requests: ts[StagingRequest], channels: object, field: 
         staging_ids = requests.staging_ids if hasattr(requests, "staging_ids") else None
         if requests.action == StagingAction.RELEASED:
             channels.stage_release(field, staging_ids=staging_ids)
+        elif requests.action == StagingAction.REJECTED:
+            channels.stage_reject(field, staging_ids=staging_ids)
         elif requests.action == StagingAction.CREATED:
             channels.stage_add(field, None, staging_ids=staging_ids)
         elif requests.action == StagingAction.ADDED:
@@ -128,15 +136,21 @@ class Staging(GatewayStruct):
     #: The ``owner`` key's value for the user who created this area, on a channel staged with ``owner``;
     #: None for an area created without one.
     owner: object = None
+    #: The submitter principal id of each item, in the same order as ``items``; empty for an item
+    #: staged without a principal
+    submitters: list = []
 
-    def add(self, struct) -> None:
+    def add(self, struct, principal: str = "") -> None:
         self.items.append(struct)
+        self.submitters.append(principal)
 
     def remove(self, struct) -> bool:
         """Remove a struct by id. Returns True if found and removed."""
         for i, item in enumerate(self.items):
             if item.id == struct.id:
                 self.items.pop(i)
+                if i < len(self.submitters):
+                    self.submitters.pop(i)
                 return True
         return False
 
@@ -144,7 +158,12 @@ class Staging(GatewayStruct):
         """Remove all items and return them."""
         items = self.items[:]
         self.items = []
+        self.submitters = []
         return items
+
+    def entries(self) -> list[tuple[Any, str]]:
+        """Each item with its submitter."""
+        return [(item, self.submitters[i] if i < len(self.submitters) else "") for i, item in enumerate(self.items)]
 
     def lookup(self) -> list:
         """Return a copy of the items list."""
@@ -198,8 +217,9 @@ class _StageManager:
     """Manages multiple staging areas for a single channel.
 
     Thread-safe: all mutations are guarded by a lock. Mutations are reported to ``on_event`` as a list
-    of ``(action, staging_id, items)`` deltas, derived by diffing the areas around each operation so
-    the branchy add/remove semantics only have to be expressed once.
+    of ``(action, staging_id, items, principal)`` deltas, and to listeners as ``(action, staging_id,
+    items)`` deltas, derived by diffing the areas around each operation so the branchy add/remove
+    semantics only have to be expressed once.
     """
 
     def __init__(self, on_event: Callable[[list], None] | None = None):
@@ -263,11 +283,11 @@ class _StageManager:
                 events.append((StagingAction.REMOVED, sid, []))
         return events
 
-    def _emit(self, events: list) -> None:
+    def _emit(self, events: list, principal: str = "") -> None:
         if not events:
             return
         if self._on_event is not None:
-            self._on_event(events)
+            self._on_event([(action, sid, items, principal) for action, sid, items in events])
         for listener in self._listeners:
             listener(events)
 
@@ -293,19 +313,21 @@ class _StageManager:
         struct: GatewayStruct | None = None,
         staging_ids: list[str] | None = None,
         owner: object = None,
+        principal: str = "",
     ) -> list[str]:
         """Add a struct to staging area(s), reporting what changed.
 
         Items must have a non-null, hashable id. Invalid items raise ValueError without changing staging.
+        ``principal`` is recorded as the struct's submitter.
 
         Returns the list of staging IDs affected.
         """
         with self._lock:
             self._validate_identity(struct)
             before = self._snapshot()
-            affected = self._stage_add(struct, staging_ids, owner)
+            affected = self._stage_add(struct, staging_ids, owner, principal)
             events = self._diff(before)
-            self._emit(events)
+            self._emit(events, principal)
         return affected
 
     def stage_remove(
@@ -313,40 +335,111 @@ class _StageManager:
         struct: GatewayStruct | None = None,
         staging_ids: list[str] | None = None,
         owner: object = None,
+        principal: str = "",
+        check: Callable[[list[tuple[Any, str]]], None] | None = None,
     ) -> list[str]:
         """Remove struct(s) from staging area(s), reporting what changed.
 
         Items must have a non-null, hashable id. Invalid items raise ValueError without changing staging.
+        ``check``, if given, is called with a list of ``(item, submitter)`` pairs for the items removed;
+        if it raises, staging is put back as it was and nothing is reported.
 
         Returns the list of staging IDs affected.
         """
         with self._lock:
             self._validate_identity(struct)
             before = self._snapshot()
+            if check is not None:
+                areas = dict(self._areas)
+                entries = {sid: area.entries() for sid, area in areas.items()}
             affected = self._stage_remove(struct, staging_ids, owner)
+            if check is not None:
+                try:
+                    check(self._removed(entries))
+                except BaseException:
+                    self._areas.clear()
+                    self._areas.update(areas)
+                    for sid, area in areas.items():
+                        area.items = [item for item, _ in entries[sid]]
+                        area.submitters = [submitter for _, submitter in entries[sid]]
+                    raise
             events = self._diff(before)
-            self._emit(events)
+            self._emit(events, principal)
         return affected
+
+    def _removed(self, entries: dict[str, list]) -> list[tuple[Any, str]]:
+        """The ``(item, submitter)`` pairs in ``entries`` that are no longer staged. Call under the lock."""
+        removed = []
+        for sid, before in entries.items():
+            area = self._areas.get(sid)
+            remaining = area.items[:] if area is not None else []
+            for item, submitter in before:
+                index = next((i for i, other in enumerate(remaining) if other is item), None)
+                if index is None:
+                    removed.append((item, submitter))
+                else:
+                    remaining.pop(index)
+        return removed
 
     def stage_release(
         self,
         staging_ids: list[str] | None = None,
         owner: object = None,
+        principal: str = "",
+        check: Callable[[list[tuple[Any, str]]], None] | None = None,
     ) -> dict[str, list[GatewayStruct]]:
         """Release staged structs, reporting one RELEASED event per staging.
 
+        No ids releases every staging area. ``check``, if given, is called with a list of
+        ``(item, submitter)`` pairs for the items to be released, before anything changes, and raises to
+        stop the release. ``submitter`` is empty for an item staged without a principal.
+
         Returns a dict mapping staging_id -> list of released structs.
         """
+        return self._take(StagingAction.RELEASED, staging_ids, owner, principal, check)
+
+    def stage_reject(
+        self,
+        staging_ids: list[str] | None = None,
+        owner: object = None,
+        principal: str = "",
+        check: Callable[[list[tuple[Any, str]]], None] | None = None,
+    ) -> dict[str, list[GatewayStruct]]:
+        """Drop staging areas without releasing them, reporting one REJECTED event per staging.
+
+        Selects areas and calls ``check`` as ``stage_release`` does. Returns a dict mapping staging_id ->
+        list of rejected structs.
+        """
+        return self._take(StagingAction.REJECTED, staging_ids, owner, principal, check)
+
+    def _take(
+        self,
+        action: StagingAction,
+        staging_ids: list[str] | None,
+        owner: object,
+        principal: str,
+        check: Callable[[list[tuple[Any, str]]], None] | None,
+    ) -> dict[str, list[GatewayStruct]]:
+        """Drop the selected staging areas and return their contents. A dropped staging is gone; its
+        contents are reported on the event (and, for a release, ticked on the channel)."""
         with self._lock:
-            released = self._stage_release(staging_ids, owner)
-            self._emit([(StagingAction.RELEASED, sid, items) for sid, items in released.items()])
-        return released
+            areas = self._areas_of(owner)
+            selected = list(areas) if staging_ids is None else [sid for sid in dict.fromkeys(staging_ids) if sid in areas]
+            if check is not None:
+                check([entry for sid in selected for entry in areas[sid].entries()])
+            taken = {}
+            for sid in selected:
+                taken[sid] = areas[sid].items[:]
+                del areas[sid]
+            self._emit([(action, sid, items) for sid, items in taken.items()], principal)
+        return taken
 
     def _stage_add(
         self,
         struct: GatewayStruct | None = None,
         staging_ids: list[str] | None = None,
         owner: object = None,
+        principal: str = "",
     ) -> list[str]:
         """Add a struct to staging area(s).
 
@@ -368,11 +461,11 @@ class _StageManager:
                 # struct, None: if staging exists, add to latest; else create new
                 if areas:
                     latest_id = list(areas.keys())[-1]
-                    areas[latest_id].add(struct)
+                    areas[latest_id].add(struct, principal)
                     return [latest_id]
                 else:
                     area = areas.new()
-                    area.add(struct)
+                    area.add(struct, principal)
                     return [area.id]
 
             if len(staging_ids) == 0:
@@ -382,17 +475,17 @@ class _StageManager:
                     for sid, area in areas.items():
                         # Add only if not already present
                         if not any(item.id == struct.id for item in area.items):
-                            area.add(struct)
+                            area.add(struct, principal)
                             affected.append(sid)
                     if not affected:
                         # Already in all, create a new one
                         area = areas.new()
-                        area.add(struct)
+                        area.add(struct, principal)
                         return [area.id]
                     return affected
                 else:
                     area = areas.new()
-                    area.add(struct)
+                    area.add(struct, principal)
                     return [area.id]
 
             # struct, [staging_id, ...]: add to specified stagings
@@ -401,7 +494,7 @@ class _StageManager:
                     raise KeyError(f"Staging ID not found: {sid}")
             affected = []
             for sid in staging_ids:
-                areas[sid].add(struct)
+                areas[sid].add(struct, principal)
                 affected.append(sid)
             return affected
 
@@ -463,33 +556,6 @@ class _StageManager:
                     affected.append(sid)
             return affected
 
-    def _stage_release(
-        self,
-        staging_ids: list[str] | None = None,
-        owner: object = None,
-    ) -> dict[str, list[GatewayStruct]]:
-        """Release staged structs.
-
-        Returns a dict mapping staging_id -> list of released structs. A released staging is dropped;
-        its contents ride the RELEASED event and the channel itself.
-        """
-        with self._lock:
-            areas = self._areas_of(owner)
-            if staging_ids is None:
-                # Release all
-                released = {}
-                for sid, area in list(areas.items()):
-                    released[sid] = area.items[:]
-                areas.clear()
-                return released
-
-            released = {}
-            for sid in staging_ids:
-                if sid in areas:
-                    released[sid] = areas[sid].items[:]
-                    del areas[sid]
-            return released
-
     def stage_list(
         self,
         staging_id: str | None = None,
@@ -535,8 +601,8 @@ def build_staging_node(element_type: type, channel: str = "", batched: bool = Fa
     event_adapter = GenericPushAdapter(StagingEvent, name=f"StagingEvents<{element_type.__name__}>")
 
     def _on_event(events: list) -> None:
-        for action, staging_id, items in events:
-            event_adapter.push_tick(StagingEvent(channel=channel, staging_id=staging_id, action=action, items=items))
+        for action, staging_id, items, principal in events:
+            event_adapter.push_tick(StagingEvent(channel=channel, staging_id=staging_id, action=action, items=items, principal=principal))
 
     stage = _StageManager(on_event=_on_event)
     release_type = list[element_type] if batched else element_type

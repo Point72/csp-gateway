@@ -1337,16 +1337,18 @@ class Channels(BaseModel, metaclass=ChannelsMetaclass):
         struct: Any = None,
         staging_ids: list[str] | None = None,
         owner: Any = None,
+        principal: str = "",
     ) -> list[str]:
         """Add a struct to staging area(s) for a channel.
 
         Items must have a non-null, hashable id; otherwise ValueError is raised before any change.
+        ``principal`` is recorded as the struct's submitter.
 
         See docs/wiki/Staging.md for full semantics.
         """
         if field not in self._stages:
             raise NoProviderException(f"No staging enabled for channel: {field}")
-        return self._stages[field].stage_add(struct, staging_ids, owner)
+        return self._stages[field].stage_add(struct, staging_ids, owner, principal)
 
     def stage_remove(
         self,
@@ -1354,34 +1356,41 @@ class Channels(BaseModel, metaclass=ChannelsMetaclass):
         struct: Any = None,
         staging_ids: list[str] | None = None,
         owner: Any = None,
+        principal: str = "",
+        check: Any = None,
     ) -> list[str]:
         """Remove struct(s) from staging area(s).
 
         Items must have a non-null, hashable id; otherwise ValueError is raised before any change.
+        ``check``, if given, is called with a list of ``(item, submitter)`` pairs for the items removed,
+        and if it raises, nothing is removed.
 
         See docs/wiki/Staging.md for full semantics.
         """
         if field not in self._stages:
             raise NoProviderException(f"No staging enabled for channel: {field}")
-        return self._stages[field].stage_remove(struct, staging_ids, owner)
+        return self._stages[field].stage_remove(struct, staging_ids, owner, principal, check)
 
     def stage_release(
         self,
         field: str,
         staging_ids: list[str] | None = None,
         owner: Any = None,
+        principal: str = "",
+        check: Any = None,
     ) -> dict[str, list[Any]]:
         """Release staged structs into the channel.
 
         On a ``ts[List[T]]`` channel each staging is pushed as one list tick; otherwise
-        items are pushed individually.
+        items are pushed individually. ``principal`` is recorded as the approver, and ``check`` works
+        as it does for ``stage_reject``.
         Returns dict mapping staging_id -> list of released structs.
         """
         if field not in self._stages:
             raise NoProviderException(f"No staging enabled for channel: {field}")
 
         stage = self._stages[field]
-        released = stage.stage_release(staging_ids, owner)
+        released = stage.stage_release(staging_ids, owner, principal, check)
 
         push_adapter = self._stage_triggers[field]
         for items in released.values():
@@ -1393,6 +1402,24 @@ class Channels(BaseModel, metaclass=ChannelsMetaclass):
                     push_adapter.push_tick(item)
 
         return released
+
+    def stage_reject(
+        self,
+        field: str,
+        staging_ids: list[str] | None = None,
+        owner: Any = None,
+        principal: str = "",
+        check: Any = None,
+    ) -> dict[str, list[Any]]:
+        """Drop staging areas without releasing them. No ids rejects every staging area.
+
+        ``principal`` is recorded as the approver. ``check``, if given, is called with a list of
+        ``(item, submitter)`` for the items to be rejected before anything changes, and raises to stop.
+        Returns dict mapping staging_id -> list of rejected structs.
+        """
+        if field not in self._stages:
+            raise NoProviderException(f"No staging enabled for channel: {field}")
+        return self._stages[field].stage_reject(staging_ids, owner, principal, check)
 
     def stage_list(
         self,

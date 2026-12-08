@@ -588,14 +588,15 @@ class DeskAuthorizer(Authorizer):
         return Decision(allowed=False, reason=f"{principal.id} may not {verb} {channel}")
 ```
 
-Routes ask the authorizer with one of four verbs:
+Routes ask the authorizer with one of five verbs:
 
-| Verb      | Asked by                                                                                                                                                     |
-| --------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `read`    | `last`, `next`, `lookup`, `state`, static fields, listing and looking up staged contents, the staging panel, websocket subscriptions, and Perspective tables |
-| `send`    | REST and websocket sends, and the `stats`, `shutdown`, `start`, and `stop` controls                                                                          |
-| `stage`   | Adding to staging                                                                                                                                            |
-| `approve` | Releasing staged items, and removing them                                                                                                                    |
+| Verb          | Asked by                                                                                                                                                     |
+| ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `read`        | `last`, `next`, `lookup`, `state`, static fields, listing and looking up staged contents, the staging panel, websocket subscriptions, and Perspective tables |
+| `send`        | REST and websocket sends, and the `stats`, `shutdown`, `start`, and `stop` controls                                                                          |
+| `stage`       | Adding to staging, and removing records the same principal staged                                                                                            |
+| `approve`     | Releasing or rejecting staged records, and removing records other principals staged                                                                          |
+| `approve_own` | Releasing or rejecting records the same principal staged, asked in addition to `approve`                                                                     |
 
 `channel` is the channel's field name, whichever alias the route was called with. State routes ask
 about the channel the state is built from, so a state alias needs no rule of its own; a state
@@ -603,10 +604,17 @@ registered with `set_state` on an edge that is not a channel is asked about by i
 keys are not passed, so a rule covers every key of a basket.
 
 Sends, stage additions, and controls are asked about once per record, with `item` set to the
-validated record, and nothing is sent or staged if any record is refused. An empty request is asked
-about once with `item=None`, and so are all other requests. A few requests can reach any channel, so
-they ask about the channel `"*"`: lookups (`/lookup/...`), which find records by id across every
-channel of a type and across staging, and the Perspective websocket, which serves every table.
+validated record, and nothing is sent or staged if any record is refused. Releases, rejections, and
+removals from staging are asked about once per staged record, and nothing changes if any record is
+refused. An empty request, or a release, rejection, or removal with no records, is asked about once
+with `item=None`, and so are all other requests. A few requests can reach any channel, so they ask about the channel `"*"`: lookups
+(`/lookup/...`), which find records by id across every channel of a type and across staging, and the
+Perspective websocket, which serves every table.
+
+If an authorizer never allows `approve_own`, a second principal must release or reject each staged
+record, though the submitter can still remove it with `stage`. The default `Authorizer` allows
+`approve_own`, along with every other verb. On a channel staged with `owner`, users other than admins
+only see their own staging areas, so refusing `approve_own` there leaves releases to admins.
 
 A refused REST request answers 403, with the decision's `reason` as `detail` for API clients. A
 refused websocket subscription or send is logged and ignored, as other invalid websocket messages
@@ -615,7 +623,8 @@ connections are checked when they subscribe or connect, so a change of policy ap
 subscriptions. The staging panel shows each viewer only the channels it may read.
 
 `authorize` runs for every checked request, on the server's event loop or a worker thread, so it
-must be fast, must not block, and must be thread-safe. The heartbeat control and the routes that list channel names are not checked.
+must be fast, must not block, and must be thread-safe. Releases, rejections, and removals call it
+while holding the channel's staging lock, so it must not wait on staging or the graph. The heartbeat control and the routes that list channel names are not checked.
 
 ### Managing API Keys
 

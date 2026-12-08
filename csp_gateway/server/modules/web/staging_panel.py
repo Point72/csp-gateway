@@ -42,6 +42,7 @@ class StagingArea(BaseModel):
     id: str
     channel: str
     url: str
+    reject_url: str
     summary: str
     overflow: str = ""
     columns: list[StagingColumn] = []
@@ -68,7 +69,7 @@ class MountStagingPanel(GatewayModule):
     `MountRestRoutes` provides). It shares the bottom drawer (the header's `+`) with the send form.
     Each staged channel contributes one block per staging area: a table with a column per struct field and
     a row per staged record, each row ending in an X that `DELETE`s just that record, plus a button that
-    `PATCH`es the whole staging into the channel.
+    `PATCH`es the whole staging into the channel and one that rejects it.
 
     The tree is reactive: it subscribes to each channel's `StagingEvent` stream and republishes the
     staging snapshot over the UI's transports wire, so stagings and records appear and disappear as they
@@ -172,6 +173,7 @@ class MountStagingPanel(GatewayModule):
                         id=f"{channel}:{staging_id}",
                         channel=channel,
                         url=self._stage_url(channel, staging_id),
+                        reject_url=self._stage_url(channel, staging_id, "/reject"),
                         summary=f"{len(records)} staged",
                         overflow=f"+{len(records) - self.max_records} more" if len(records) > self.max_records else "",
                         columns=[StagingColumn(id=name) for name in columns],
@@ -197,9 +199,9 @@ class MountStagingPanel(GatewayModule):
         value = getattr(record, name, None)
         return "" if value is None else str(value)
 
-    def _stage_url(self, channel: str, staging_id: str) -> str:
+    def _stage_url(self, channel: str, staging_id: str, action: str = "") -> str:
         version = self.app.web_app.api_version_for("stage", self.api_version, f"/{channel}")
-        return self.app.api_url(f"/stage/{channel}?id={staging_id}", version)
+        return self.app.api_url(f"/stage/{channel}{action}?id={staging_id}", version)
 
     def _panel(self) -> Any:
         """The reactive tree: an empty-state callout, or one block per pending staging area."""
@@ -217,7 +219,7 @@ class MountStagingPanel(GatewayModule):
         ).style(padding="0.5rem")
 
     def _area_block(self) -> Any:
-        """One staging area: a header, its record table, and the button that releases the whole thing."""
+        """One staging area: a header, its record table, and the buttons that release or reject the whole thing."""
         from spaday import element
         from spaday.actions import CallEndpoint, item
         from spaday.components.shell import Column, Each, Row
@@ -236,9 +238,11 @@ class MountStagingPanel(GatewayModule):
         # Struct fields are unbounded in number, so the table scrolls rather than squeezing its columns.
         scroller = element("div", table).style(overflow_x="auto")
         overflow = element("small").compute("textContent", item("overflow")).style(opacity="0.7")
-        release = WaButton(variant="brand").text("Submit staging").style(width="100%").on("click", CallEndpoint("PATCH", item("url")))
+        release = WaButton(variant="brand").text("Submit staging").style(flex="1").on("click", CallEndpoint("PATCH", item("url")))
+        reject = WaButton(variant="danger", appearance="outlined").text("Reject").on("click", CallEndpoint("POST", item("reject_url")))
+        buttons = Row(release, reject, gap="0.4rem")
 
-        return Column(header, scroller, overflow, release, gap="0.4rem").style(
+        return Column(header, scroller, overflow, buttons, gap="0.4rem").style(
             border="1px solid var(--spa-border)", border_radius="6px", padding="0.5rem"
         )
 

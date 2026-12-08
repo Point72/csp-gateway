@@ -17,7 +17,7 @@ if TYPE_CHECKING:
 
 __all__ = ("ALLOW", "ALL_CHANNELS", "Authorizer", "Decision", "Verb", "authorize", "authorize_identity", "require")
 
-Verb = Literal["read", "send", "stage", "approve"]
+Verb = Literal["read", "send", "stage", "approve", "approve_own"]
 
 # The channel asked about by requests that can reach any channel, such as Perspective tables
 ALL_CHANNELS = "*"
@@ -41,8 +41,13 @@ class Authorizer(BaseModel):
     - `read`: `last`, `next`, `lookup`, `state`, static fields, staged contents (including the
       staging panel), websocket subscriptions, and Perspective tables;
     - `send`: REST and websocket sends, and the controls that act on the graph;
-    - `stage`: adding to staging;
-    - `approve`: releasing staged items, and removing them.
+    - `stage`: adding to staging, and removing records the same principal staged;
+    - `approve`: releasing or rejecting staged records, and removing records other principals staged;
+    - `approve_own`: releasing or rejecting records the same principal staged, asked in addition to
+      `approve`.
+
+    If an authorizer does not allow `approve_own`, a second principal must release or reject each
+    staged record.
 
     `authorize` is called for every checked request, from the server's event loop or worker threads,
     so it must be fast, must not block, and must be thread-safe.
@@ -55,9 +60,11 @@ class Authorizer(BaseModel):
         """Decide one action.
 
         `channel` is the channel's field name (for state routes, the channel the state is built
-        from), or `ALL_CHANNELS` for requests that can reach any channel. Sends, stage additions, and
-        controls are decided once per record, with `item` set to the validated record; other
-        requests are decided once, with `item` None.
+        from), or `ALL_CHANNELS` for requests that can reach any channel. Sends, stage additions,
+        controls, releases, rejections, and removals are decided once per record, with `item` set to
+        the record; other requests, and releases, rejections, or removals with no records, are
+        decided once, with `item` None. Releases, rejections, and removals call it while holding the
+        channel's staging lock.
         """
         return ALLOW
 

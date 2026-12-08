@@ -106,6 +106,7 @@ class TestStagingSnapshot:
         assert area.channel == "orders"
         assert area.summary == "2 staged"
         assert area.url == f"/api/v1/stage/orders?id={staging_id}"
+        assert area.reject_url == f"/api/v1/stage/orders/reject?id={staging_id}"
         assert [cell.value for record in area.records for cell in record.cells] == ["AAPL", "10", "MSFT", "20"]
 
     def test_each_struct_field_becomes_a_column(self, gateway, client: TestClient):
@@ -206,8 +207,9 @@ class TestStagingTemplate:
         # A row's delete resolves its own staging's url and its own record id from the enclosing scopes.
         assert '"url": {"expr": "scope", "name": "area", "path": "url"}' in blob
         assert '"id": {"expr": "scope", "name": "record", "path": "id"}' in blob
-        # Release targets the area currently being repeated.
+        # Release and reject target the area currently being repeated.
         assert '"method": "PATCH", "url": {"expr": "item", "path": "url"}' in blob
+        assert '"method": "POST", "url": {"expr": "item", "path": "reject_url"}' in blob
 
 
 class TestStagingLiveUpdates:
