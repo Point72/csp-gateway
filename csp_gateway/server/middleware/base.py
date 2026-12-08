@@ -1,11 +1,7 @@
 from collections.abc import Callable
-from fnmatch import fnmatch
 from typing import Any
 
 from ccflow import PyObjectPath
-from fastapi import Request
-from starlette.middleware.base import RequestResponseEndpoint
-from starlette.responses import Response
 
 from csp_gateway.server import GatewayChannels, GatewayModule
 
@@ -13,7 +9,6 @@ __all__ = ("AuthenticationMiddleware", "IdentityAwareMiddlewareMixin")
 
 
 class AuthenticationMiddleware(GatewayModule):
-    scope: str | list[str] | None = "*"
     check: PyObjectPath | Callable | None = None
 
     def get_check_callable(self) -> Callable | None:
@@ -22,13 +17,6 @@ class AuthenticationMiddleware(GatewayModule):
             return None
         return self.check if callable(self.check) else self.check.object
 
-    def _matches_scope(self, path: str) -> bool:
-        """Check if path matches any of the scope glob patterns."""
-        if self.scope is None:
-            return True
-        patterns = self.scope if isinstance(self.scope, list) else [self.scope]
-        return any(fnmatch(path, pattern) for pattern in patterns)
-
     def validate(self) -> Callable:
         """Return a FastAPI dependency function for credential validation.
 
@@ -36,26 +24,12 @@ class AuthenticationMiddleware(GatewayModule):
         - Accept credentials (extracted via Security dependencies)
         - Return a validated identity/token on success
         - Raise HTTPException on failure
-
-        Note: Scope checking via _matches_scope() is available but not automatically
-        applied in validate() due to WebSocket route compatibility constraints.
         """
         raise NotImplementedError("Subclasses must implement validate()")
 
-    def _skip_if_out_of_scope(self, request: Request) -> bool:
-        """Check if request is out of scope. Returns True if should skip auth."""
-        return not self._matches_scope(request.url.path)
-
     def get_check_dependency(self) -> Callable:
-        """Return the validate() dependency. Scope checking is handled in validate()."""
+        """Return the validate() dependency."""
         return self.validate()
-
-    async def check_scope(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
-        """Check that request path is valid in the scope/s. Returns True if in scope."""
-        if self._matches_scope(request.url.path):
-            return await call_next(request)
-        # Path not in scope, skip authentication middleware
-        return await call_next(request)
 
     def connect(self, channels: GatewayChannels) -> None:
         # NO-OP
