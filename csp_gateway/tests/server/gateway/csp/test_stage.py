@@ -18,7 +18,15 @@ from csp_gateway import (
     GatewayStruct,
     State,
 )
-from csp_gateway.server.gateway.csp.stage import Stage, Staging, StagingAction, StagingEvent, StagingRequest, _StageManager, apply_stage_requests
+from csp_gateway.server.gateway.csp.stage import (
+    Stage,
+    Staging,
+    StagingAction,
+    StagingEvent,
+    StagingRequest,
+    _StageManager,
+    apply_stage_requests,
+)
 from csp_gateway.testing import GatewayTestHarness
 from csp_gateway.utils import NoProviderException
 
@@ -118,10 +126,10 @@ class TestStageManager:
         actions = []
 
         def on_event(events):
-            if any(action == StagingAction.ADDED for action, _, _ in events):
+            if any(action == StagingAction.ADDED for action, *_ in events):
                 entered.set()
                 assert resume.wait(timeout=5)
-            actions.extend(action for action, _, _ in events)
+            actions.extend(action for action, *_ in events)
 
         stage = _StageManager(on_event=on_event)
         with ThreadPoolExecutor(max_workers=2) as executor:
@@ -581,7 +589,7 @@ def _events():
     captured = []
 
     def on_event(events):
-        captured.extend((action, sid, [i.id for i in items]) for action, sid, items in events)
+        captured.extend((action, sid, [i.id for i in items]) for action, sid, items, _ in events)
 
     return _StageManager(on_event=on_event), captured
 
@@ -662,6 +670,131 @@ class TestStagingEvents:
         assert stage.stage_list() == []
         assert stage.stage_lookup() == {}
         assert stage.stage_lookup(sid) == {}
+
+
+def _deltas():
+    """A _StageManager plus the (action, symbols, principal) deltas it reports."""
+    captured = []
+
+    def on_event(events):
+        captured.extend((action, [i.symbol for i in items], principal) for action, _, items, principal in events)
+
+    return _StageManager(on_event=on_event), captured
+
+
+def _refuse(records):
+    raise PermissionError("refused")
+
+
+class TestSubmittersAndApprovers:
+    def test_events_record_who_staged_and_who_approved(self):
+        stage, captured = _deltas()
+        (first,) = stage.stage_add(OrderStruct(symbol="AAPL"), principal="alice")
+        stage.stage_add(OrderStruct(symbol="GOOG"), staging_ids=[first], principal="bob")
+        (second,) = stage.stage_add(principal="bob")
+        stage.stage_add(OrderStruct(symbol="MSFT"), staging_ids=[second], principal="bob")
+        stage.stage_release([first], principal="carol")
+        stage.stage_reject([second], principal="carol")
+        assert captured == [
+            (StagingAction.CREATED, [], "alice"),
+            (StagingAction.ADDED, ["AAPL"], "alice"),
+            (StagingAction.ADDED, ["GOOG"], "bob"),
+            (StagingAction.CREATED, [], "bob"),
+            (StagingAction.ADDED, ["MSFT"], "bob"),
+            (StagingAction.RELEASED, ["AAPL", "GOOG"], "carol"),
+            (StagingAction.REJECTED, ["MSFT"], "carol"),
+        ]
+
+    def test_check_sees_each_item_with_its_submitter(self):
+        stage = _StageManager()
+        s1, s2 = OrderStruct(symbol="AAPL"), OrderStruct(symbol="GOOG")
+        (sid,) = stage.stage_add(s1, principal="alice")
+        stage.stage_add(s2, staging_ids=[sid])
+        seen = []
+        stage.stage_release(check=seen.extend)
+        assert seen == [(s1, "alice"), (s2, "")]
+
+    @pytest.mark.parametrize("method", ["stage_release", "stage_reject"])
+    def test_a_refused_check_changes_nothing(self, method):
+        stage, captured = _deltas()
+        s = OrderStruct(symbol="AAPL")
+        (sid,) = stage.stage_add(s, principal="alice")
+        captured.clear()
+        with pytest.raises(PermissionError):
+            getattr(stage, method)(check=_refuse)
+        assert stage.stage_lookup() == {sid: [s]}
+        assert captured == []
+
+    def test_reject_drops_stagings_without_keeping_them(self):
+        stage = _StageManager()
+        s = OrderStruct(symbol="AAPL")
+        (sid,) = stage.stage_add(s)
+        (other,) = stage.stage_add()
+        assert stage.stage_reject([sid, sid, "missing"]) == {sid: [s]}
+        assert stage.stage_list() == [other]
+        assert stage.stage_reject() == {other: []}
+        assert stage.stage_list() == []
+
+    def test_records_sharing_an_id_keep_their_own_submitters(self):
+        stage = _StageManager()
+        s1, s2 = OrderStruct(symbol="AAPL"), OrderStruct(symbol="GOOG")
+        s2.id = s1.id
+        (sid,) = stage.stage_add(s1, principal="alice")
+        stage.stage_add(s2, staging_ids=[sid], principal="bob")
+        stage.stage_add(s1, staging_ids=[sid])
+        seen = []
+        stage.stage_release(check=seen.extend, staging_ids=[sid])
+        assert seen == [(s1, "alice"), (s2, "bob"), (s1, "")]
+
+    def test_removing_a_record_drops_its_own_submitter(self):
+        stage = _StageManager()
+        s1, s2 = OrderStruct(symbol="AAPL"), OrderStruct(symbol="GOOG")
+        s2.id = s1.id
+        (sid,) = stage.stage_add(s1, principal="alice")
+        stage.stage_add(s2, staging_ids=[sid], principal="bob")
+        removed = []
+        stage.stage_remove(s1, staging_ids=[sid], check=removed.extend)
+        assert removed == [(s1, "alice")]
+        seen = []
+        stage.stage_release(check=seen.extend)
+        assert seen == [(s2, "bob")]
+
+    def test_remove_check_sees_every_record_a_clear_drops(self):
+        stage = _StageManager()
+        s1, s2 = OrderStruct(symbol="AAPL"), OrderStruct(symbol="GOOG")
+        stage.stage_add(s1, principal="alice")
+        (second,) = stage.stage_add(principal="bob")
+        stage.stage_add(s2, staging_ids=[second], principal="bob")
+        removed = []
+        stage.stage_remove(staging_ids=[], check=removed.extend)
+        assert removed == [(s1, "alice"), (s2, "bob")]
+        assert stage.stage_list() == []
+
+    @pytest.mark.parametrize("staging_ids", [None, [], "first"])
+    def test_a_refused_remove_check_puts_everything_back(self, staging_ids):
+        stage, captured = _deltas()
+        s1, s2 = OrderStruct(symbol="AAPL"), OrderStruct(symbol="GOOG")
+        (first,) = stage.stage_add(s1, principal="alice")
+        stage.stage_add(s2, staging_ids=[first], principal="bob")
+        (second,) = stage.stage_add(principal="bob")
+        stage.stage_add(s2, staging_ids=[second], principal="bob")
+        captured.clear()
+        with pytest.raises(PermissionError):
+            stage.stage_remove(staging_ids=[first] if staging_ids == "first" else staging_ids, check=_refuse)
+        assert stage.stage_lookup() == {first: [s1, s2], second: [s2]}
+        assert captured == []
+        seen = []
+        stage.stage_release(check=seen.extend)
+        assert seen == [(s1, "alice"), (s2, "bob"), (s2, "bob")]
+
+    def test_listeners_receive_events_without_the_principal(self):
+        stage = _StageManager()
+        received = []
+        stage.add_listener(received.extend)
+        s = OrderStruct(symbol="AAPL")
+        (sid,) = stage.stage_add(s, principal="alice")
+        stage.stage_reject(principal="bob")
+        assert received == [(StagingAction.CREATED, sid, []), (StagingAction.ADDED, sid, [s]), (StagingAction.REJECTED, sid, [s])]
 
 
 @csp.node
@@ -904,6 +1037,17 @@ class TestStagingRequests:
                     endtime=timedelta(seconds=1),
                 )
                 assert channels.calls == [(method, expected)], (action, items, expected)
+
+    def test_rejected_request_rejects(self):
+        calls = []
+
+        class RecordingChannels:
+            def stage_reject(self, field, staging_ids=None):
+                calls.append((field, staging_ids))
+
+        request = StagingRequest(action=StagingAction.REJECTED, staging_ids=["s1"])
+        csp.run(apply_stage_requests, csp.const(request), RecordingChannels(), "orders", starttime=datetime(2020, 1, 1), endtime=timedelta(seconds=1))
+        assert calls == [("orders", ["s1"])]
 
     def test_requests_require_staging_to_be_enabled(self):
         from csp_gateway import GatewaySettings

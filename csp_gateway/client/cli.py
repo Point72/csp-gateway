@@ -185,7 +185,7 @@ def _json_default(obj: Any) -> Any:
     return str(obj)
 
 
-_STAGING_ACTIONS = ("list", "lookup", "new", "add", "remove", "clear", "release")
+_STAGING_ACTIONS = ("list", "lookup", "new", "add", "remove", "clear", "release", "reject")
 
 
 class GatewayClientCLI:
@@ -479,7 +479,8 @@ class GatewayClientCLI:
             "  add      add DATA to staging areas (default: the latest, or a new one)\n"
             "  remove   remove DATA from staging areas (default: the latest)\n"
             "  clear    empty staging areas without releasing (default: the latest)\n"
-            "  release  release staged values into the channel (default: all)"
+            "  release  release staged values into the channel (default: all)\n"
+            "  reject   drop staging areas without releasing them (default: all)"
         ),
     )
     @argument("action", choices=_STAGING_ACTIONS, help="Staging action")
@@ -512,6 +513,8 @@ class GatewayClientCLI:
             return client.stage_remove(args.channel, data=args.data, staging_ids=staging_ids, **kwargs)
         if action == "clear":
             return client.stage_clear(args.channel, staging_ids=staging_ids, **kwargs)
+        if action == "reject":
+            return client.stage_reject(args.channel, staging_ids=staging_ids, **kwargs)
         return client.stage_release(args.channel, staging_ids=staging_ids, **kwargs)
 
     @command(

@@ -67,7 +67,9 @@ def add_stage_routes(
             owner = _owner(request, field)
             # Registered for lookup only if staged; an id in use is a 409
             with claim_lookup(data):
-                affected = request.app.gateway.channels.stage_add(field, struct=data, staging_ids=staging_ids, owner=owner)
+                affected = request.app.gateway.channels.stage_add(
+                    field, struct=data, staging_ids=staging_ids, owner=owner, principal=_principal_id(request)
+                )
             # Return the affected stagings with their contents
             result = request.app.gateway.channels.stage_lookup(field, owner=owner)
             filtered = {sid: result.get(sid, []) for sid in affected}
@@ -107,12 +109,17 @@ def add_stage_routes(
         - Body with struct, id=: remove struct from all stagings
         - Body with struct, id=<id>: remove struct from specific staging
         """
-        # Removing staged records, possibly other principals', rejects them as a release would accept them
-        require(request, "approve", field)
         try:
             staging_ids = _parse_staging_ids(id)
             owner = _owner(request, field)
-            affected = request.app.gateway.channels.stage_remove(field, struct=data, staging_ids=staging_ids, owner=owner)
+            affected = request.app.gateway.channels.stage_remove(
+                field,
+                struct=data,
+                staging_ids=staging_ids,
+                owner=owner,
+                principal=_principal_id(request),
+                check=_removal_check(request, field),
+            )
             # Return affected staging IDs mapped to their remaining contents
             result = request.app.gateway.channels.stage_lookup(field, owner=owner)
             filtered = {sid: result.get(sid, []) for sid in affected}
@@ -146,10 +153,15 @@ def add_stage_routes(
         - No id: release all stagings
         - id=<ids>: release specific staging(s)
         """
-        require(request, "approve", field)
         try:
             staging_ids = _parse_staging_ids(id)
-            released = request.app.gateway.channels.stage_release(field, staging_ids=staging_ids, owner=_owner(request, field))
+            released = request.app.gateway.channels.stage_release(
+                field,
+                staging_ids=staging_ids,
+                owner=_owner(request, field),
+                principal=_principal_id(request),
+                check=_approval_check(request, field),
+            )
             return _serialize_staging_result(released)
         except NoProviderException:
             raise HTTPException(status_code=404, detail=f"Staging not enabled for channel: {field}")
@@ -169,6 +181,45 @@ def add_stage_routes(
             responses=get_default_responses(),
             include_in_schema=False,
         )(stage_release)
+
+    # POST /stage/<channel>/reject — stage_reject
+    def stage_reject(
+        request: Request,
+        id: str | None = Query(None, description="Comma-separated staging IDs to reject"),
+    ):
+        """Drop staged structs without releasing them.
+
+        - No id: reject all stagings
+        - id=<ids>: reject specific staging(s)
+        """
+        try:
+            staging_ids = _parse_staging_ids(id)
+            rejected = request.app.gateway.channels.stage_reject(
+                field,
+                staging_ids=staging_ids,
+                owner=_owner(request, field),
+                principal=_principal_id(request),
+                check=_approval_check(request, field),
+            )
+            return _serialize_staging_result(rejected)
+        except NoProviderException:
+            raise HTTPException(status_code=404, detail=f"Staging not enabled for channel: {field}")
+        except (ValueError, KeyError) as e:
+            raise HTTPException(status_code=400, detail=str(e))
+
+    api_router.post(
+        f"/{field}/reject",
+        responses=get_default_responses(),
+        name=f"Stage Reject {field}",
+        description=f"Drop staged structs for channel `{field}` without releasing them.",
+    )(stage_reject)
+
+    if "_" in field:
+        api_router.post(
+            f"/{field.replace('_', '-')}/reject",
+            responses=get_default_responses(),
+            include_in_schema=False,
+        )(stage_reject)
 
     # GET /stage/<channel> — stage_list
     def stage_list(
@@ -259,6 +310,38 @@ def _owner(request: Request, field: str):
         return request.app.gateway.channels.stage_owner(field, getattr(request.state, "identity", None))
     except PermissionError as e:
         raise HTTPException(status_code=403, detail=str(e))
+
+
+def _principal_id(request: Request) -> str:
+    """The id of the request's principal, or empty without `MountPrincipalMiddleware`."""
+    principal = getattr(request.state, "principal", None)
+    return principal.id if principal is not None else ""
+
+
+def _approval_check(request: Request, field: str):
+    """A `check` for releasing or rejecting: the caller needs `approve` for each record, and also
+    `approve_own` for each record it staged. With nothing selected, `approve` is asked once."""
+    principal = _principal_id(request)
+
+    def check(records: list) -> None:
+        for item, submitter in records or [(None, "")]:
+            require(request, "approve", field, [item])
+            if principal and submitter == principal:
+                require(request, "approve_own", field, [item])
+
+    return check
+
+
+def _removal_check(request: Request, field: str):
+    """A `check` for removing: the caller needs `stage` for each record it staged, and `approve` for each
+    of the rest, since removing those rejects them. With nothing removed, `approve` is asked once."""
+    principal = _principal_id(request)
+
+    def check(records: list) -> None:
+        for item, submitter in records or [(None, "")]:
+            require(request, "stage" if principal and submitter == principal else "approve", field, [item])
+
+    return check
 
 
 def _parse_staging_ids(id_param: str | None) -> list[str] | None:

@@ -20,7 +20,8 @@ from csp_gateway import (
     MountStagingPanel,
     MountWebSocketRoutes,
 )
-from csp_gateway.server.demo import ExampleGatewayChannels, ExampleModule
+from csp_gateway.server.demo import ExampleData, ExampleGatewayChannels, ExampleModule
+from csp_gateway.server.gateway.csp.stage import StagingAction
 from csp_gateway.server.middleware.principal import MountPrincipalMiddleware
 from csp_gateway.server.middleware.principals import ApiKey, Principal, PrincipalStore
 from csp_gateway.server.modules.web.websocket import MountWebSocketRoutes as WebSocketModule
@@ -39,6 +40,7 @@ needs_ui = pytest.mark.skipif(not HAS_UI, reason="spaday UI dependencies are not
 
 ALICE = {"token": "alice-token"}
 BOB = {"token": "bob-token"}
+STAGE = "/api/v1/stage/example-with-stage"
 
 
 class RuleAuthorizer(Authorizer):
@@ -160,16 +162,65 @@ class TestAuthorization:
         assert _refused(client.post("/api/v1/send/basket", json={"A": {"x": 1}}, headers=BOB), "send basket refused")
 
     def test_staging(self, client):
-        assert client.post("/api/v1/stage/example-with-stage", json={"x": 1}, headers=BOB).status_code == 200
-        assert _refused(client.post("/api/v1/stage/example-with-stage", json={"x": 1, "y": "blocked"}, headers=BOB), "blocked item")
-        assert _refused(client.get("/api/v1/stage/example-with-stage", headers=BOB), "read example_with_stage refused")
-        assert _refused(client.put("/api/v1/stage/example-with-stage", headers=BOB), "read example_with_stage refused")
-        assert _refused(client.patch("/api/v1/stage/example-with-stage", headers=BOB), "approve example_with_stage refused")
-        assert client.get("/api/v1/stage/example-with-stage", headers=ALICE).status_code == 200
-        assert client.patch("/api/v1/stage/example-with-stage", headers=ALICE).status_code == 200
-        # Removing staged records rejects them, which needs the same verb as releasing them
-        assert _refused(client.request("DELETE", "/api/v1/stage/example-with-stage", headers=BOB), "approve example_with_stage refused")
-        assert client.request("DELETE", "/api/v1/stage/example-with-stage", headers=ALICE).status_code == 200
+        assert client.post(STAGE, json={"x": 1}, headers=BOB).status_code == 200
+        assert _refused(client.post(STAGE, json={"x": 1, "y": "blocked"}, headers=BOB), "blocked item")
+        assert _refused(client.get(STAGE, headers=BOB), "read example_with_stage refused")
+        assert _refused(client.put(STAGE, headers=BOB), "read example_with_stage refused")
+        # Releasing or rejecting needs `approve`, even for records the caller staged
+        assert _refused(client.patch(STAGE, headers=BOB), "approve example_with_stage refused")
+        assert _refused(client.post(f"{STAGE}/reject", headers=BOB), "approve example_with_stage refused")
+        assert client.get(STAGE, headers=ALICE).status_code == 200
+        assert client.patch(STAGE, headers=ALICE).status_code == 200
+        # With nothing staged, releasing and rejecting are still checked
+        assert _refused(client.patch(STAGE, headers=BOB), "approve example_with_stage refused")
+        assert _refused(client.post(f"{STAGE}/reject", headers=BOB), "approve example_with_stage refused")
+        assert client.post(f"{STAGE}/reject", headers=ALICE).status_code == 200
+        # Removing nothing is asked about once
+        assert _refused(client.request("DELETE", STAGE, headers=BOB), "approve example_with_stage refused")
+        assert client.request("DELETE", STAGE, headers=ALICE).status_code == 200
+
+    def test_removing_staged_records(self, client, gateway):
+        (bobs,) = client.post(STAGE, json={"x": 4}, headers=BOB).json().values()
+        (alices,) = client.post(STAGE, json={"x": 5}, headers=ALICE).json().values()
+        # Removing another principal's record rejects it, which needs `approve`
+        assert _refused(client.request("DELETE", STAGE, json={"id": alices[-1]["id"]}, headers=BOB), "approve example_with_stage refused")
+        # Clearing every area is checked against each record it would drop, and a refusal changes nothing
+        assert _refused(client.request("DELETE", f"{STAGE}?id=", headers=BOB), "approve example_with_stage refused")
+        assert len(next(iter(client.put(STAGE, headers=ALICE).json().values()))) == 2
+        # A submitter may withdraw its own record with `stage`
+        assert client.request("DELETE", STAGE, json={"id": bobs[0]["id"]}, headers=BOB).status_code == 200
+        # The authorizer sees each record, so a record it refuses cannot be cleared along with the rest
+        gateway.channels.stage_add("example_with_stage", ExampleData(x=6, y="blocked"))
+        assert _refused(client.request("DELETE", f"{STAGE}?id=", headers=ALICE), "blocked item")
+        assert [record["x"] for records in client.put(STAGE, headers=ALICE).json().values() for record in records] == [5, 6]
+        gateway.channels.stage_remove("example_with_stage", staging_ids=[])
+
+    def test_staging_records_submitter_and_approver(self, client, gateway):
+        # The hook that feeds the channel's `StagingEvent` stream
+        stage = gateway.channels._stages["example_with_stage"]
+        events, on_event = [], stage._on_event
+        stage._on_event = lambda batch: (events.extend(batch), on_event(batch))
+        try:
+            assert client.post(STAGE, json={"x": 2}, headers=BOB).status_code == 200
+            (staged,) = client.post(STAGE, json={"x": 3}, headers=ALICE).json().values()
+            assert [record["x"] for record in staged] == [2, 3]
+            # Alice may approve Bob's record but not her own, and a refusal leaves the staging as it was
+            assert _refused(client.patch(STAGE, headers=ALICE), "approve_own example_with_stage refused")
+            assert _refused(client.post(f"{STAGE}/reject", headers=ALICE), "approve_own example_with_stage refused")
+            assert [record["x"] for records in client.put(STAGE, headers=ALICE).json().values() for record in records] == [2, 3]
+            assert client.request("DELETE", STAGE, json={"id": staged[1]["id"]}, headers=ALICE).status_code == 200
+            assert client.post(f"{STAGE}/reject", headers=ALICE).status_code == 200
+            assert client.put(STAGE, headers=ALICE).json() == {}
+        finally:
+            stage._on_event = on_event
+        recorded = [(action, [item.x for item in items], principal) for action, _, items, principal in events]
+        assert recorded == [
+            (StagingAction.CREATED, [], "bob"),
+            (StagingAction.ADDED, [2], "bob"),
+            (StagingAction.ADDED, [3], "alice"),
+            (StagingAction.REMOVED, [3], "alice"),
+            (StagingAction.REJECTED, [2], "alice"),
+        ]
 
     @needs_ui
     def test_staging_panel_shows_readable_channels(self, client, gateway):

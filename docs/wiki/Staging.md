@@ -100,10 +100,29 @@ Returns `{staging_id: [structs]}`.
 A released staging area is **dropped**, not archived: its contents have been delivered on the channel
 and on the release event, so it no longer appears in `stage_list` or `stage_lookup`.
 
+### `stage_reject(field, staging_ids=None)`
+
+Drops staging areas without releasing them. It selects areas as `stage_release` does, and reports a
+`REJECTED` event for each area with the records it held. Returns `{staging_id: [structs]}`.
+
 ### `stage_list(field, staging_id=None)` and `stage_lookup(field, staging_id=None)`
 
 `stage_list` returns the pending staging ids, or `[staging_id]` if that one is pending and `[]` if it
 is not. `stage_lookup` returns `{staging_id: [structs]}` for the pending areas.
+
+### Submitters and approvers
+
+`stage_add`, `stage_remove`, `stage_release`, and `stage_reject` take a `principal`: the id of the
+principal making the change. `stage_add` records it as the submitter of each record it adds, and each
+event the call causes includes it, so the `ADDED` events name who staged each record and the `RELEASED`
+and `REJECTED` events name who released or rejected it. The REST routes pass the request's principal
+when `MountPrincipalMiddleware` is mounted, and an empty id otherwise.
+
+`stage_remove`, `stage_release`, and `stage_reject` also take a `check`, which is called with a list
+of `(record, submitter)` pairs for the records the call removes, releases, or rejects. If it raises,
+nothing changes and no events are reported. `submitter` is empty for a record staged without a principal. The REST
+routes use it to ask the authorizer about each record; see
+[Authorization](Modules#Authorization).
 
 ## REST API
 
@@ -111,13 +130,14 @@ Each staged channel is mounted under `/api/v1/stage/{channel}` by `MountRestRout
 parameter is a comma-separated list of staging ids; omitting it is the unset case above, and passing
 it empty (`?id=`) is the empty-list case.
 
-| Method   | Operation                                                    |
-| -------- | ------------------------------------------------------------ |
-| `POST`   | `stage_add` — body is the struct, or empty to open a staging |
-| `DELETE` | `stage_remove` — body is the struct, or empty to empty/drop  |
-| `PATCH`  | `stage_release`                                              |
-| `GET`    | `stage_list`                                                 |
-| `PUT`    | `stage_lookup`                                               |
+| Method                              | Operation                                                    |
+| ----------------------------------- | ------------------------------------------------------------ |
+| `POST`                              | `stage_add` — body is the struct, or empty to open a staging |
+| `DELETE`                            | `stage_remove` — body is the struct, or empty to empty/drop  |
+| `PATCH`                             | `stage_release`                                              |
+| `POST` to `/stage/{channel}/reject` | `stage_reject`                                               |
+| `GET`                               | `stage_list`                                                 |
+| `PUT`                               | `stage_lookup`                                               |
 
 A validator rejecting a staged struct surfaces as a `422`; see
 [Develop](Develop#Custom-Struct-Validators).
@@ -136,15 +156,20 @@ record:
 events = channels.get_stage_events("orders")   # ts[StagingEvent]
 ```
 
-| Field        | Meaning                                                      |
-| ------------ | ------------------------------------------------------------ |
-| `channel`    | The staged channel                                           |
-| `staging_id` | The staging area affected                                    |
-| `action`     | `CREATED`, `ADDED`, `REMOVED` or `RELEASED`                  |
-| `items`      | The record involved, or every released record for `RELEASED` |
+| Field        | Meaning                                                                        |
+| ------------ | ------------------------------------------------------------------------------ |
+| `channel`    | The staged channel                                                             |
+| `staging_id` | The staging area affected                                                      |
+| `action`     | `CREATED`, `ADDED`, `REMOVED`, `RELEASED` or `REJECTED`                        |
+| `items`      | The record involved, or every record in the area for `RELEASED` and `REJECTED` |
+| `principal`  | The id of the principal whose request caused the event, or empty               |
 
 `CREATED` carries no items, and a staging area that is dropped reports a `REMOVED` per record followed
-by a `REMOVED` with no items for the area itself.
+by a `REMOVED` with no items for the area itself. A released or rejected area reports only its
+`RELEASED` or `REJECTED` event, and is gone afterwards.
+
+`StagingEvent` ticks include the `principal`. Listeners added with `channels.add_stage_listener`
+receive `(action, staging_id, items)` tuples, without it.
 
 This makes staging composable. A module can watch one channel's staging, build its own on another
 channel, and follow the upstream release:
@@ -169,6 +194,6 @@ Staging can also be mutated from a timeseries, as the graph-native counterpart t
 channels.set_stage_requests("orders", requests)   # ts[StagingRequest]
 ```
 
-A `StagingRequest` carries an `action` (the same four), the `items` to stage or unstage, and
+A `StagingRequest` carries an `action` (the same five), the `items` to stage or unstage, and
 `staging_ids`. Leaving `staging_ids` unset means the unset case above; setting it to an empty list
 means the empty-list case. A `REMOVED` request with no items empties rather than unstaging a record.
