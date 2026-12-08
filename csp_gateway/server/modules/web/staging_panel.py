@@ -7,6 +7,7 @@ from csp_gateway.server import ChannelSelection, GatewayChannels, GatewayModule
 # Imported from the leaf module, not the `csp_gateway.server` package: that package re-exports
 # `.modules` before `.web`, so it is only partially initialized while this module is imported.
 from csp_gateway.server.web import GatewayWebApp
+from csp_gateway.server.web.authorization import authorize_identity
 
 if TYPE_CHECKING:
     from csp_gateway.server.web.spaday_ui import GatewayUI
@@ -127,8 +128,9 @@ class MountStagingPanel(GatewayModule):
         """Send the current staging snapshot to every connected viewer."""
         if self.handle is None:
             return
-        if self._owner_channels(self.channels):
-            # With staging areas tied to users (`Stage(owner=...)`), each viewer sees a different set
+        if self._owner_channels(self.channels) or getattr(self.app.web_app.app.state, "principal_middleware", None) is not None:
+            # With staging areas tied to users (`Stage(owner=...)`), or an authorizer deciding who may
+            # read each channel, each viewer sees a different set
             self.handle.publish(self._snapshot)
         else:
             self.handle.publish(self._snapshot())
@@ -152,6 +154,8 @@ class MountStagingPanel(GatewayModule):
         channels = self.channels
         areas = []
         for channel in self._selected(channels):
+            if not authorize_identity(self.app.web_app.app, identity, "read", channel).allowed:
+                continue
             try:
                 owner = channels.stage_owner(channel, identity)
             except PermissionError:

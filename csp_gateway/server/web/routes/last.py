@@ -7,6 +7,7 @@ from starlette.concurrency import run_in_threadpool
 from csp_gateway.server import ChannelSelection
 from csp_gateway.utils import NoProviderException, coerce_basket_key
 
+from ..authorization import require
 from ..utils import get_default_responses
 from .shared import _validate_batch_size, get_fully_qualified_type_name, prepare_response, response_model_for
 
@@ -46,6 +47,7 @@ def add_last_routes(
             # Throw 404 if not a supported channel
             if not hasattr(request.app.gateway.channels, field):
                 raise HTTPException(status_code=404, detail=f"Channel not found: {field}")
+            require(request, "read", field)
 
             if subroute_key is str:
                 actual_key = key
@@ -90,6 +92,7 @@ def add_last_routes(
             # Throw 404 if not a supported channel
             if not hasattr(request.app.gateway.channels, field):
                 raise HTTPException(status_code=404, detail=f"Channel not found: {field}")
+            require(request, "read", field)
 
             # Grab the request off the edge
             try:
@@ -137,6 +140,7 @@ def add_last_routes(
             # Throw 404 if not a supported channel
             if not hasattr(request.app.gateway.channels, field):
                 raise HTTPException(status_code=404, detail=f"Channel not found: {field}")
+            require(request, "read", field)
 
             # Grab the request off the edge
             try:
