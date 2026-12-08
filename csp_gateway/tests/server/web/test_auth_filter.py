@@ -8,6 +8,7 @@ from datetime import timedelta
 import csp
 import pytest
 from csp import ts
+from fastapi import Request
 from fastapi.testclient import TestClient
 
 from csp_gateway import (
@@ -702,3 +703,104 @@ class TestNextFilteringIntegration:
         assert auth_filter is not None
         assert "user_data" in auth_filter._next_filtered_channels
         assert auth_filter.next_filter_timeout == 5.0
+
+
+def _post(path, body):
+    payload = json.dumps(body).encode()
+
+    async def receive():
+        return {"type": "http.request", "body": payload, "more_body": False}
+
+    return Request({"type": "http", "method": "POST", "path": path, "headers": [], "query_string": b""}, receive)
+
+
+def _get(path):
+    return Request({"type": "http", "method": "GET", "path": path, "headers": [], "query_string": b""})
+
+
+class TestRouteAliases:
+    """Channel checks apply to hyphenated route spellings too."""
+
+    @pytest.mark.parametrize(
+        "path,route,expected",
+        [
+            ("/api/v1/send/user_data", "send", "user_data"),
+            ("/api/v1/send/user-data", "send", "user_data"),
+            ("/api/v1/send/user-data/", "send", "user_data"),
+            ("/api/v1/last/user-data/some-key", "last", "user_data/some-key"),
+            ("/api/v1/next/user-data", "next", "user_data"),
+            ("/api/v1/resend/user-data", "send", None),
+        ],
+    )
+    def test_channel_path(self, path, route, expected):
+        assert AuthFilterMiddleware._channel_path(path, route) == expected
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("path", ["/api/v1/send/user_data", "/api/v1/send/user-data"])
+    async def test_send_validation_on_both_spellings(self, path):
+        middleware = AuthFilterMiddleware(filter_fields=["user"])
+        middleware._send_validated_channels.add("user_data")
+        response = await middleware._validate_send_request(_post(path, {"user": "bob", "data": "x"}), {"user": "alice"})
+        assert response is not None and response.status_code == 403
+
+    @pytest.mark.asyncio
+    async def test_send_validation_unknown_channel_falls_through(self):
+        middleware = AuthFilterMiddleware(filter_fields=["user"])
+        middleware._send_validated_channels.add("user_data")
+        assert await middleware._validate_send_request(_post("/api/v1/send/other-data", {"user": "bob"}), {"user": "alice"}) is None
+
+    def test_cached_last_on_hyphenated_spelling(self):
+        middleware = AuthFilterMiddleware(filter_fields=["user"])
+        middleware._cached_channels.add("user_data")
+        middleware._identity_cache["user_data"] = {"alice": {"user": "alice", "data": "cached"}}
+        response = middleware._handle_cached_last(_get("/api/v1/last/user-data"), {"user": "alice"})
+        assert response is not None
+        assert json.loads(response.body)[0]["data"] == "cached"
+
+
+class TestRouteAliasesIntegration:
+    """Send validation applies to both route spellings through the mounted app."""
+
+    @pytest.fixture(scope="class")
+    def free_port(self):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("", 0))
+            return s.getsockname()[1]
+
+    @pytest.fixture(scope="class")
+    def alias_gateway(self, free_port):
+        gateway = Gateway(
+            modules=[
+                UserDataModule(),
+                MountRestRoutes(force_mount_all=True),
+                MountExternalAPIKeyMiddleware(external_validator=mock_api_key_validator_by_user),
+                AuthFilterMiddleware(
+                    filter_fields=["user"],
+                    send_validation_channels=ChannelSelection(include=["user_data"]),
+                ),
+            ],
+            channels=UserDataChannels(),
+            settings=GatewaySettings(PORT=free_port),
+        )
+        return gateway
+
+    @pytest.fixture(scope="class")
+    def alias_server(self, alias_gateway):
+        alias_gateway.start(rest=True, _in_test=True)
+        yield alias_gateway
+        alias_gateway.stop()
+
+    @pytest.fixture(scope="class")
+    def alias_client(self, alias_server) -> TestClient:
+        return TestClient(alias_server.web_app.get_fastapi())
+
+    @pytest.mark.parametrize("path", ["/api/v1/send/user_data", "/api/v1/send/user-data"])
+    def test_send_mismatched_data_rejected(self, alias_client: TestClient, monkeypatch, path):
+        async def identity(self, request):
+            return {"user": "alice"}
+
+        monkeypatch.setattr(AuthFilterMiddleware, "get_identity_from_request", identity)
+        # token=alice_key gets the request past the API key middleware
+        response = alias_client.post(f"{path}?token=alice_key", json={"user": "bob", "data": "x"})
+        assert response.status_code == 403
+        assert "does not match" in response.json()["detail"]
