@@ -667,6 +667,8 @@ class GatewayWebApp:
             indexer=spec.indexer,
             batch_size=batch_size,
             materialize=materialize,
+            # Authorized as the channel the state is built from, so an alias needs no rule of its own
+            channel=spec.source_field,
         )
 
     def add_state_available_channels(self, fields: set[str] | None = None, version: str | None = None) -> None:

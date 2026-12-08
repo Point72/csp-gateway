@@ -3,6 +3,7 @@ from pydantic import BaseModel, Field
 
 from csp_gateway.server import ChannelSelection, GatewayChannels, GatewayModule
 from csp_gateway.server.web import GatewayWebApp, get_default_responses
+from csp_gateway.server.web.authorization import require
 
 
 class MountFieldRestRoutes(GatewayModule):
@@ -53,6 +54,7 @@ def add_field_routes(
         # Throw 404 if not a supported channel
         if not hasattr(request.app.gateway.channels, field):
             raise HTTPException(status_code=404, detail=f"Channel field not found: {field}")
+        require(request, "read", field)
 
         # Grab the request off the edge
         try:

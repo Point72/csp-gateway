@@ -7,6 +7,7 @@ from pydantic import BaseModel
 from csp_gateway.utils import NoProviderException
 from csp_gateway.utils.struct.base import claim_lookup, incoming
 
+from ..authorization import require
 from ..utils import get_default_responses
 from .shared import _validate_batch_size, get_fully_qualified_type_name, prepare_response, response_model_for
 
@@ -57,6 +58,7 @@ def add_send_routes(
 
             if not isinstance(data, list):
                 data = [data]
+            require(request, "send", field, data)
             # Registered for lookup only if the send goes through; an id in use is a 409
             with claim_lookup(data):
                 if len(data):
@@ -109,6 +111,7 @@ def add_send_routes(
             if not hasattr(request.app.gateway.channels, field):
                 raise HTTPException(status_code=404, detail=f"Channel not found: {field}")
 
+            require(request, "send", field, [item for value in data.values() for item in (value if isinstance(value, list) else [value])])
             # Registered for lookup only if the send goes through; an id in use is a 409
             with claim_lookup(data):
                 # send to the edge
@@ -160,6 +163,7 @@ def add_send_routes(
 
             if not isinstance(data, list):
                 data = [data]
+            require(request, "send", field, data)
             # Registered for lookup only if the send goes through; an id in use is a 409
             with claim_lookup(data):
                 if len(data):

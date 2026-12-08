@@ -35,6 +35,7 @@
   - [Credentials and Sessions](#credentials-and-sessions)
   - [Single Sign-On](#single-sign-on)
   - [Principal Identity](#principal-identity)
+  - [Authorization](#authorization)
   - [Managing API Keys](#managing-api-keys)
 - [AuthFilterMiddleware](#authfiltermiddleware)
   - [Multiple Authentication Middlewares](#multiple-authentication-middlewares)
@@ -570,6 +571,51 @@ or hashes. Use `id` (or an attribute such as `user`) as the field for `AuthFilte
 ```python
 orders: Annotated[ts[Order], Stage(owner="id")] = None
 ```
+
+### Authorization
+
+`authorizer` decides what each principal may do. The default `Authorizer` allows every request, so
+adding the middleware changes nothing until you set your own. A subclass overrides one method:
+
+```python
+from csp_gateway import Authorizer, Decision
+
+
+class DeskAuthorizer(Authorizer):
+    def authorize(self, principal, verb, channel, item=None) -> Decision:
+        if verb == "read" or "traders" in principal.groups:
+            return Decision(allowed=True)
+        return Decision(allowed=False, reason=f"{principal.id} may not {verb} {channel}")
+```
+
+Routes ask the authorizer with one of four verbs:
+
+| Verb      | Asked by                                                                                                                                                     |
+| --------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `read`    | `last`, `next`, `lookup`, `state`, static fields, listing and looking up staged contents, the staging panel, websocket subscriptions, and Perspective tables |
+| `send`    | REST and websocket sends, and the `stats`, `shutdown`, `start`, and `stop` controls                                                                          |
+| `stage`   | Adding to staging                                                                                                                                            |
+| `approve` | Releasing staged items, and removing them                                                                                                                    |
+
+`channel` is the channel's field name, whichever alias the route was called with. State routes ask
+about the channel the state is built from, so a state alias needs no rule of its own; a state
+registered with `set_state` on an edge that is not a channel is asked about by its own name. Dict-basket
+keys are not passed, so a rule covers every key of a basket.
+
+Sends, stage additions, and controls are asked about once per record, with `item` set to the
+validated record, and nothing is sent or staged if any record is refused. An empty request is asked
+about once with `item=None`, and so are all other requests. A few requests can reach any channel, so
+they ask about the channel `"*"`: lookups (`/lookup/...`), which find records by id across every
+channel of a type and across staging, and the Perspective websocket, which serves every table.
+
+A refused REST request answers 403, with the decision's `reason` as `detail` for API clients. A
+refused websocket subscription or send is logged and ignored, as other invalid websocket messages
+are, and a refused Perspective connection is closed with code 1008. Websocket and Perspective
+connections are checked when they subscribe or connect, so a change of policy applies to new
+subscriptions. The staging panel shows each viewer only the channels it may read.
+
+`authorize` runs for every checked request, on the server's event loop or a worker thread, so it
+must be fast, must not block, and must be thread-safe. The heartbeat control and the routes that list channel names are not checked.
 
 ### Managing API Keys
 

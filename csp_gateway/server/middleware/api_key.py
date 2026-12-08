@@ -121,10 +121,11 @@ class MountAPIKeyMiddleware(AuthenticationMiddleware):
         @app.app.exception_handler(403)
         async def custom_403_handler(request: Request = None, *args):
             if app.is_api_request(request):
-                # programmatic api access, return json
+                # programmatic api access, return json, with the reason a route gave for refusing
+                detail = getattr(args[0], "detail", None) if args else None
                 return JSONResponse(
                     {
-                        "detail": self.unauthorized_status_message,
+                        "detail": detail if isinstance(detail, str) and detail else self.unauthorized_status_message,
                         "status_code": 403,
                     },
                     status_code=403,
