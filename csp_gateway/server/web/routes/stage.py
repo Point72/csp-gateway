@@ -17,6 +17,7 @@ from pydantic import BaseModel
 from csp_gateway.utils import NoProviderException
 from csp_gateway.utils.struct.base import claim_lookup, incoming, type_adapter_for
 
+from ..authorization import require
 from ..utils import get_default_responses
 
 log = logging.getLogger(__name__)
@@ -60,6 +61,7 @@ def add_stage_routes(
         - Body with struct, no id: add to latest staging or create new
         - Body with struct, id=<ids>: add to specified staging(s)
         """
+        require(request, "stage", field, [data])
         try:
             staging_ids = _parse_staging_ids(id)
             owner = _owner(request, field)
@@ -105,6 +107,8 @@ def add_stage_routes(
         - Body with struct, id=: remove struct from all stagings
         - Body with struct, id=<id>: remove struct from specific staging
         """
+        # Removing staged records, possibly other principals', rejects them as a release would accept them
+        require(request, "approve", field)
         try:
             staging_ids = _parse_staging_ids(id)
             owner = _owner(request, field)
@@ -142,6 +146,7 @@ def add_stage_routes(
         - No id: release all stagings
         - id=<ids>: release specific staging(s)
         """
+        require(request, "approve", field)
         try:
             staging_ids = _parse_staging_ids(id)
             released = request.app.gateway.channels.stage_release(field, staging_ids=staging_ids, owner=_owner(request, field))
@@ -175,6 +180,7 @@ def add_stage_routes(
         - No id: list all staging IDs
         - id=<id>: check if specific staging exists
         """
+        require(request, "read", field)
         try:
             return request.app.gateway.channels.stage_list(field, staging_id=id, owner=_owner(request, field))
         except NoProviderException:
@@ -206,6 +212,7 @@ def add_stage_routes(
         - No id: list all staging contents
         - id=<id>: list contents of specific staging
         """
+        require(request, "read", field)
         try:
             result = request.app.gateway.channels.stage_lookup(field, staging_id=id, owner=_owner(request, field))
             return _serialize_staging_result(result)

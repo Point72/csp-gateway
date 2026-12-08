@@ -1161,7 +1161,11 @@ class GatewayUI:
         """
         auth_filter = self._auth_filter
         if auth_filter is None:
-            return _ANONYMOUS_TENANT, None
+            # `MountPrincipalMiddleware` records the identity while authenticating the connection
+            identity = getattr(getattr(websocket, "state", None), "identity", None)
+            if not identity:
+                return _ANONYMOUS_TENANT, None
+            return json.dumps(identity, sort_keys=True, default=str), identity
         try:
             identity = await auth_filter.get_identity_from_websocket(websocket)
         except Exception:

@@ -6,6 +6,7 @@ from fastapi import APIRouter, BackgroundTasks, HTTPException, Request, Response
 
 from csp_gateway.utils import Controls, EngineNotRunningException, GatewayException
 
+from ..authorization import require
 from ..utils import get_default_responses
 from .shared import get_fully_qualified_type_name, prepare_response, response_model_for
 
@@ -106,6 +107,7 @@ def add_controls_routes(api_router: APIRouter, field: str) -> None:
             # Throw 404 if not a supported channel
             if not hasattr(request.app.gateway.channels, "controls"):
                 raise HTTPException(status_code=404, detail="Channel not found: controls")
+            require(request, "send", "controls", [data])
 
             # send data to csp
             request.app.gateway.channels.send("controls", data)
@@ -133,10 +135,11 @@ def add_controls_routes(api_router: APIRouter, field: str) -> None:
 
             This endpoint will cleanly shutdown the engine and webserver. It is used for the kill switch in UIs.
             """
+            data = Controls(name="shutdown", status="ok")
+            require(request, "send", "controls", [data])
             # FIXME ugly
             background_tasks.add_task(request.app.gateway.stop, user_initiated=True)
 
-            data = Controls(name="shutdown", status="ok")
             return prepare_response(data, is_list_model=False)
 
     elif field == "start":
@@ -155,6 +158,8 @@ def add_controls_routes(api_router: APIRouter, field: str) -> None:
             Waits (up to 10 seconds) for the graph to start running. Returns `409` if the graph is not deferred, or has
             already been started or stopped.
             """
+            data = Controls(name="start", status="ok")
+            require(request, "send", "controls", [data])
             gateway = request.app.gateway
             try:
                 gateway.start_graph()
@@ -162,7 +167,6 @@ def add_controls_routes(api_router: APIRouter, field: str) -> None:
                 raise HTTPException(status_code=409, detail=str(e))
             await _wait_for(lambda: gateway.running or not gateway.output.is_alive())
 
-            data = Controls(name="start", status="ok")
             return prepare_response(data, is_list_model=False)
 
     elif field == "stop":
@@ -184,6 +188,8 @@ def add_controls_routes(api_router: APIRouter, field: str) -> None:
 
             Waits (up to 10 seconds) for the graph to stop. Returns `409` if the graph is not running.
             """
+            data = Controls(name="stop", status="ok")
+            require(request, "send", "controls", [data])
             gateway = request.app.gateway
             try:
                 gateway.stop_graph()
@@ -191,7 +197,6 @@ def add_controls_routes(api_router: APIRouter, field: str) -> None:
                 raise HTTPException(status_code=409, detail=str(e))
             await _wait_for(lambda: not gateway.output.is_alive())
 
-            data = Controls(name="stop", status="ok")
             return prepare_response(data, is_list_model=False)
 
     else:

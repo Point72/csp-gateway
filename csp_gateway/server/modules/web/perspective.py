@@ -18,14 +18,17 @@ import pyarrow
 import pyarrow.json
 from csp import ts
 from fastapi import APIRouter, HTTPException, Request, Response, WebSocket
+from fastapi.exceptions import WebSocketException
 from perspective import Client, Server, Table
 from perspective.handlers.starlette import PerspectiveStarletteHandler
 from pydantic import BaseModel, Field, PrivateAttr, field_validator, model_validator
+from starlette.status import WS_1008_POLICY_VIOLATION
 from starlette.websockets import WebSocketDisconnect
 from typing_extensions import TypeAliasType
 
 from csp_gateway.server import ChannelSelection, GatewayChannels, GatewayModule
 from csp_gateway.server.web import GatewayWebApp, get_default_responses
+from csp_gateway.server.web.authorization import ALL_CHANNELS, authorize
 from csp_gateway.utils import PickleableQueue, get_args, get_origin, get_thread
 
 if TYPE_CHECKING:
@@ -602,6 +605,10 @@ class MountPerspectiveTables(GatewayModule):
         self._check_unused_tables(object.__getattribute__(app.gateway, "channels"))
 
         async def websocket_handler(websocket: WebSocket) -> None:
+            # A Perspective client can open any table, so this needs `read` on every channel
+            decision = authorize(websocket, "read", ALL_CHANNELS)
+            if not decision.allowed:
+                raise WebSocketException(code=WS_1008_POLICY_VIOLATION, reason=decision.reason)
             handler = PerspectiveStarletteHandler(perspective_server=self._server, websocket=websocket)
             try:
                 await handler.run()

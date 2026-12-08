@@ -16,6 +16,7 @@ from starlette.websockets import WebSocket
 
 from ..settings import GatewaySettings
 from ..web import GatewayWebApp
+from ..web.authorization import Authorizer
 from .api_key import MountAPIKeyMiddleware
 from .base import IdentityAwareMiddlewareMixin
 from .hacks.api_key_middleware_websocket_fix import (
@@ -57,6 +58,7 @@ class MountPrincipalMiddleware(MountAPIKeyMiddleware, IdentityAwareMiddlewareMix
     store: PrincipalStore = Field(default_factory=PrincipalStore, description="The principals and API keys to authenticate against.")
     api_key: str | list[str] | None = Field(default=None, exclude=True, description="Not used: keys come from `store`.")
     oidc: OidcLogin | None = Field(default=None, description="OIDC provider for single sign-on.")
+    authorizer: Authorizer = Field(default_factory=Authorizer, description="Decides what each principal may do; the default allows everything.")
 
     _sessions: dict[str, _Session] = PrivateAttr(default_factory=dict)
 
@@ -184,6 +186,8 @@ class MountPrincipalMiddleware(MountAPIKeyMiddleware, IdentityAwareMiddlewareMix
         return validate_credentials
 
     def rest(self, app: GatewayWebApp) -> None:
+        # Routes find the authorizer through the app
+        app.app.state.principal_middleware = self
         auth_router: APIRouter = app.get_router("auth")
 
         @auth_router.get("/login")

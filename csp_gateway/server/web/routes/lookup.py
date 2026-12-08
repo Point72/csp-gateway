@@ -6,6 +6,7 @@ from pydantic import BaseModel
 from csp_gateway.server import ChannelSelection
 from csp_gateway.utils.struct import global_lookup
 
+from ..authorization import ALL_CHANNELS, require
 from ..utils import get_default_responses
 from .shared import _validate_batch_size, get_fully_qualified_type_name, prepare_response, response_model_for
 
@@ -37,6 +38,8 @@ def add_lookup_routes(
         # Throw 404 if not a supported channel
         if not hasattr(request.app.gateway.channels, field):
             raise HTTPException(status_code=404, detail=f"Channel not found: {field}")
+        # Records are looked up by type, so one may come from any channel of that type, or from staging
+        require(request, "read", ALL_CHANNELS)
 
         # lookup by id
         res = model.lookup(id)
@@ -82,6 +85,8 @@ def add_lookup_available_channels(api_router: APIRouter, fields: set[str] | None
         This endpoint lets you lookup any GatewayStruct by its globally unique `id`.
         Returns the GatewayStruct instance if found, otherwise returns 404.
         """
+        # The record could belong to any channel
+        require(request, "read", ALL_CHANNELS)
         result = global_lookup(id)
         if result is None:
             raise HTTPException(status_code=404, detail=f"No GatewayStruct found with id: {id}")

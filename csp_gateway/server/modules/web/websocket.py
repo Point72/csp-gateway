@@ -21,6 +21,7 @@ from csp_gateway.server.web import (
     get_default_responses,
     prepare_response,
 )
+from csp_gateway.server.web.authorization import Verb, authorize
 from csp_gateway.utils import LookupConflict, enum_by_name, is_gateway_struct_like
 from csp_gateway.utils.struct.base import claim_lookup, validate_incoming
 
@@ -249,6 +250,13 @@ class MountWebSocketRoutes(GatewayModule):
             # push tick to csp
             self._disconnect_events[channel_and_key].push_tick((uuid, websocket))
 
+    @staticmethod
+    def _allowed(websocket: WebSocket, verb: Verb, channel: str, items: list | tuple = ()) -> bool:
+        decision = authorize(websocket, verb, channel, items)
+        if not decision.allowed:
+            log.info(f"Refused websocket {verb} on {channel}: {decision.reason}")
+        return decision.allowed
+
     def handle_message(self, message: dict, uuid: str, websocket: WebSocket):
         action = message.get("action", None)
 
@@ -269,6 +277,8 @@ class MountWebSocketRoutes(GatewayModule):
 
         if dict_basket_keys and "key" not in message:
             if action in ("subscribe", "unsubscribe"):
+                if action == "subscribe" and not self._allowed(websocket, "read", channel):
+                    return
                 # Apply the action to all keys in the dict basket
                 for key in dict_basket_keys:
                     self._handle_subscription(action, (channel, key), uuid, websocket)
@@ -297,6 +307,10 @@ class MountWebSocketRoutes(GatewayModule):
                 log.info(f"unsupported channel: {channel}")
             else:
                 log.info(f"unsupported channel: {channel} (dict-basket) with key: {key}")
+            return
+
+        # The heartbeat carries no channel data
+        if action == "subscribe" and channel != "heartbeat" and not self._allowed(websocket, "read", channel):
             return
 
         if action == "send" and not self.readonly:
@@ -329,6 +343,9 @@ class MountWebSocketRoutes(GatewayModule):
                     datum = [validate_incoming(channel_type, obj) for obj in msg_data]
                 except Exception:
                     log.exception("Error during websocket data conversion")
+                    return
+
+                if not self._allowed(websocket, "send", channel, datum):
                     return
 
                 try:
