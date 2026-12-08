@@ -41,12 +41,13 @@ from typing import Any
 import csp
 from csp import ts
 from fastapi import Request
-from pydantic import Field, PrivateAttr
+from pydantic import BaseModel, Field, PrivateAttr
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 from starlette.responses import Response
 from starlette.websockets import WebSocket
 
 from csp_gateway.server import ChannelSelection, GatewayChannels, GatewayModule
+from csp_gateway.utils.struct.base import type_adapter_for
 
 from ..web import GatewayWebApp
 from .base import IdentityAwareMiddlewareMixin
@@ -268,9 +269,8 @@ class AuthFilterMiddleware(GatewayModule):
             )
 
         # Serialize the cached value
-        if hasattr(cached, "type_adapter"):
-            # It's a GatewayStruct
-            json_bytes = b"[" + cached.type_adapter().dump_json(cached) + b"]"
+        if isinstance(cached, BaseModel) or hasattr(cached, "type_adapter"):
+            json_bytes = b"[" + type_adapter_for(cached).dump_json(cached) + b"]"
             return Response(
                 content=json_bytes,
                 media_type="application/json",

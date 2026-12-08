@@ -4,7 +4,7 @@ from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel
 
 from csp_gateway.server import ChannelSelection
-from csp_gateway.utils.struct import global_lookup
+from csp_gateway.utils.struct import GatewayLookupMixin, global_lookup
 
 from ..authorization import ALL_CHANNELS, require
 from ..utils import get_default_responses
@@ -23,10 +23,14 @@ def add_lookup_routes(
     *,
     batch_size: int = 500,
     materialize: bool = True,
-) -> None:
+) -> bool:
+    """Mount the lookup routes for `field`, returning False without mounting them if its records cannot be looked up."""
     _validate_batch_size(batch_size)
     if model and get_origin(model) is list:
         model = get_args(model)[0]
+    # Only records with the lookup mixin are registered for lookup, so a plain pydantic model has nothing to find
+    if not (isinstance(model, type) and issubclass(model, GatewayLookupMixin)):
+        return False
 
     # Get the fully qualified type name for the description
     fq_type_name = get_fully_qualified_type_name(model)
@@ -60,6 +64,7 @@ def add_lookup_routes(
         response_model=response_model_for(list[model]),
         include_in_schema=False,
     )(lookup)
+    return True
 
 
 def add_lookup_available_channels(api_router: APIRouter, fields: set[str] | None = None, *, batch_size: int = 500, materialize: bool = True) -> None:

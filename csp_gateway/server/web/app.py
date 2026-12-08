@@ -592,7 +592,7 @@ class GatewayWebApp:
         api_router = self.get_router("next", version)
         add_next_available_channels(api_router=api_router, fields=fields)
 
-    def add_lookup_api(self, field: str, version: str | None = None, *, batch_size: int = 500, materialize: bool = True) -> None:
+    def add_lookup_api(self, field: str, version: str | None = None, *, batch_size: int = 500, materialize: bool = True) -> bool:
         api_router = self.get_router("lookup", version)
         dict_basket = self._is_dict_basket_field(field=field)
 
@@ -601,7 +601,7 @@ class GatewayWebApp:
         else:
             model = self._get_field_pydantic_type(field)
 
-        add_lookup_routes(api_router=api_router, field=field, model=model, batch_size=batch_size, materialize=materialize)
+        return add_lookup_routes(api_router=api_router, field=field, model=model, batch_size=batch_size, materialize=materialize)
 
     def add_lookup_available_channels(
         self, fields: set[str] | None = None, version: str | None = None, *, batch_size: int = 500, materialize: bool = True

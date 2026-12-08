@@ -136,11 +136,12 @@ class MountRestRoutes(GatewayModule):
 
     def _mount_lookup(self, app: GatewayWebApp) -> None:
         selection = ChannelSelection() if self.force_mount_all else self.mount_lookup
-        channels_set = set(selection.select_from(app.gateway.channels_model))
+        channels_set = set()
 
         # Bind every wire
         for name in selection.select_from(app.gateway.channels_model):
             # Install on router
-            app.add_lookup_api(name, version=self.api_version, batch_size=self.batch_size, materialize=self.materialize)
+            if app.add_lookup_api(name, version=self.api_version, batch_size=self.batch_size, materialize=self.materialize):
+                channels_set.add(name)
 
         app.add_lookup_available_channels(channels_set, version=self.api_version, batch_size=self.batch_size, materialize=self.materialize)

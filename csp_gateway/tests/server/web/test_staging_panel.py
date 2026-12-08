@@ -10,6 +10,7 @@ import csp
 import pytest
 from csp import ts
 from fastapi.testclient import TestClient
+from pydantic import BaseModel
 
 from csp_gateway import (
     ChannelSelection,
@@ -32,9 +33,27 @@ class Order(GatewayStruct):
     quantity: int = 0
 
 
+class Note(BaseModel):
+    id: str | None = None
+    text: str = ""
+
+
+class NumberedNote(BaseModel):
+    id: int | None = None
+    text: str = ""
+
+
+class RawNote(csp.Struct):
+    id: str
+    text: str
+
+
 class StagedChannels(GatewayChannels):
     orders: ts[Order] = None
     other: ts[Order] = None
+    notes: ts[Note] = None
+    numbered: ts[NumberedNote] = None
+    raw: ts[RawNote] = None
 
 
 class StagingModule(GatewayModule):
@@ -44,6 +63,11 @@ class StagingModule(GatewayModule):
         channels.set_stage("orders")
         channels.set_stage("other")
         channels.add_send_channel("orders")
+        channels.set_channel("notes", csp.null_ts(Note))
+        channels.set_stage("notes")
+        for name, typ in (("numbered", NumberedNote), ("raw", RawNote)):
+            channels.set_channel(name, csp.null_ts(typ))
+            channels.set_stage(name)
 
 
 def _stage(client: TestClient, **fields) -> str:
@@ -56,6 +80,8 @@ def _stage(client: TestClient, **fields) -> str:
 def _clear(client: TestClient) -> None:
     client.request("DELETE", "/api/v1/stage/orders?id=")
     client.request("DELETE", "/api/v1/stage/other?id=")
+    for channel in ("notes", "numbered", "raw"):
+        client.request("DELETE", f"/api/v1/stage/{channel}?id=")
 
 
 def _panel_of(gateway) -> MountStagingPanel:
@@ -113,6 +139,13 @@ class TestStagingSnapshot:
         _stage(client, symbol="AAPL", quantity=10)
         (area,) = _areas(gateway)
         assert [column.id for column in area.columns] == ["symbol", "quantity"]
+
+    @pytest.mark.parametrize("channel,record_id", [("notes", "n1"), ("numbered", 7), ("raw", "r1")])
+    def test_non_gateway_struct_fields_become_columns(self, gateway, client: TestClient, channel, record_id):
+        assert client.post(f"/api/v1/stage/{channel}", json={"id": record_id, "text": "hello"}).status_code == 200
+        (area,) = _areas(gateway)
+        assert [column.id for column in area.columns] == ["text"]
+        assert [(record.id, [cell.value for cell in record.cells]) for record in area.records] == [(str(record_id), ["hello"])]
 
     def test_excluded_columns_are_omitted(self, gateway, client: TestClient):
         panel = _panel_of(gateway)
