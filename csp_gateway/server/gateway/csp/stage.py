@@ -65,7 +65,7 @@ class StagingRequest(GatewayStruct):
     """
 
     action: StagingAction = StagingAction.ADDED
-    staging_ids: list = []
+    staging_ids: list
     items: list = []
 
 
