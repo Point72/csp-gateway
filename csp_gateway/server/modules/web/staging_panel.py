@@ -179,7 +179,7 @@ class MountStagingPanel(GatewayModule):
                         columns=[StagingColumn(id=name) for name in columns],
                         records=[
                             StagingRecord(
-                                id=record.id,
+                                id=str(record.id),
                                 cells=[StagingCell(id=name, value=self._cell_text(record, name)) for name in columns],
                             )
                             for record in shown
@@ -189,11 +189,14 @@ class MountStagingPanel(GatewayModule):
         return StagingState(empty=not areas, staged=bool(areas), areas=areas)
 
     def _columns(self, records: list) -> list[str]:
-        """The struct fields to show, in declaration order, skipping ones no record has set."""
+        """The record fields to show, in declaration order, skipping ones no record has set."""
         excluded = set(self.excluded_columns)
         if not records:
             return []
-        return [name for name in type(records[0]).metadata() if name not in excluded and any(hasattr(r, name) for r in records)]
+        cls = type(records[0])
+        # Pydantic models (`GatewayStruct` included) list their fields in `model_fields`, a raw `csp.Struct` in `metadata()`
+        names = cls.model_fields if issubclass(cls, BaseModel) else cls.metadata()
+        return [name for name in names if name not in excluded and any(hasattr(r, name) for r in records)]
 
     def _cell_text(self, record: Any, name: str) -> str:
         value = getattr(record, name, None)

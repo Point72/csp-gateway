@@ -8,7 +8,7 @@ import csp
 import janus
 from csp import ts
 from csp.impl.genericpushadapter import GenericPushAdapter
-from pydantic import Field, PrivateAttr, TypeAdapter
+from pydantic import BaseModel, Field, PrivateAttr, TypeAdapter
 from starlette.websockets import WebSocket, WebSocketDisconnect
 from uvicorn.protocols.utils import ClientDisconnected
 
@@ -22,7 +22,7 @@ from csp_gateway.server.web import (
     prepare_response,
 )
 from csp_gateway.server.web.authorization import Verb, authorize
-from csp_gateway.utils import LookupConflict, enum_by_name, is_gateway_struct_like
+from csp_gateway.utils import LookupConflict, enum_by_name
 from csp_gateway.utils.struct.base import claim_lookup, validate_incoming
 
 log = getLogger(__name__)
@@ -326,7 +326,7 @@ class MountWebSocketRoutes(GatewayModule):
                 log.info(f"unsupported data: {message}")
                 return
 
-            if is_gateway_struct_like(channel_type):
+            if issubclass(channel_type, BaseModel):
                 # parse out the object and send
                 msg_data = message.get("data")
 

@@ -137,7 +137,8 @@ def _get_ts_pydantic_field_type(outer_type):
         is_list = get_origin(normalized_type) is list
         if is_list:
             ts_type = get_args(normalized_type)[0]
-        if not isinstance(ts_type, type) or (not is_gateway_struct_like(ts_type) and not issubclass(ts_type, State)):
+        # Plain pydantic models are served by the web APIs too; they are only left out of snapshots
+        if not isinstance(ts_type, type) or not issubclass(ts_type, (BaseModel, State)):
             # if not issubclass(ts_type, csp.Struct):
             #     raise Exception(
             #         "GatewayChannels instances can only contain timeseries of GatewayStruct, got: {}".format(

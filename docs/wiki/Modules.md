@@ -1169,7 +1169,7 @@ modules:
 - **mount_send** (`ChannelSelection`): channels to include in send routes
 - **mount_stage** (`ChannelSelection`): channels to include in stage routes (automatically includes channels with `Stage()` annotation or `set_stage` call)
 - **mount_state** (`ChannelSelection`): channels to include in state routes
-- **mount_lookup** (`ChannelSelection`): channels to include in lookup routes
+- **mount_lookup** (`ChannelSelection`): channels to include in lookup routes. Only `GatewayStruct` records are registered for lookup, so channels of other types, such as plain Pydantic models or `int`, get no lookup route and are not listed.
 - **batch_size** (`int`, default `500`): maximum number of records encoded per JSON batch. Must be positive.
 - **materialize** (`bool`, default `True`): encode the complete JSON response in memory before sending headers, with `Content-Length`. When `False`, stream encoded batches without `Content-Length`.
 
