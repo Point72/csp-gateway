@@ -1,3 +1,4 @@
+import asyncio
 from collections import OrderedDict
 from collections.abc import Iterable
 from datetime import date, datetime, timedelta
@@ -19,7 +20,6 @@ import pyarrow.json
 from csp import ts
 from fastapi import APIRouter, HTTPException, Request, Response, WebSocket
 from perspective import Client, Server, Table
-from perspective.handlers.starlette import PerspectiveStarletteHandler
 from pydantic import BaseModel, Field, PrivateAttr, field_validator, model_validator
 from starlette.websockets import WebSocketDisconnect
 from typing_extensions import TypeAliasType
@@ -602,12 +602,19 @@ class MountPerspectiveTables(GatewayModule):
         self._check_unused_tables(object.__getattribute__(app.gateway, "channels"))
 
         async def websocket_handler(websocket: WebSocket) -> None:
-            handler = PerspectiveStarletteHandler(perspective_server=self._server, websocket=websocket)
+            loop = asyncio.get_running_loop()
+            # Perspective replies from whichever thread handled the request, so schedule sends on the loop thread-safely
+            session = self._server.new_session(lambda msg: loop.call_soon_threadsafe(loop.create_task, websocket.send_bytes(msg)))
             try:
-                await handler.run()
+                await websocket.accept()
+                while True:
+                    # A request on a large view can take seconds; handle it off the event loop so other routes are served
+                    await asyncio.to_thread(session.handle_request, await websocket.receive_bytes())
             except WebSocketDisconnect:
                 # ignore
                 ...
+            finally:
+                session.close()
 
         # Get API Router
         api_router: APIRouter = app.get_router("api", self.api_version)

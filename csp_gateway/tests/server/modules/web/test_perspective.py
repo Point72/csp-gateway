@@ -1,6 +1,9 @@
 import json
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, date, datetime, timedelta
 from enum import Enum, auto
+from types import SimpleNamespace
 from typing import Annotated
 from unittest.mock import MagicMock
 
@@ -10,6 +13,8 @@ import polars as pl
 import pytest
 from csp import ts
 from csp.typing import Numpy1DArray
+from fastapi import APIRouter, FastAPI
+from fastapi.testclient import TestClient
 from perspective import Server
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -793,6 +798,42 @@ def test_tables_unified_api():
     assert table_len("test_channel_limited") == 3
     # limit_channel has limit=5
     assert table_len("limit_channel") == 5
+
+
+def test_websocket_request_does_not_block_event_loop():
+    entered, release = threading.Event(), threading.Event()
+
+    class Session:
+        def __init__(self, send):
+            self.send = send
+
+        def handle_request(self, message):
+            entered.set()
+            assert release.wait(timeout=10), "perspective request was never released"
+            self.send(b"reply to " + message)
+
+        def close(self):
+            pass
+
+    module = MountPerspectiveTables()
+    module._server = SimpleNamespace(new_session=Session)
+    router = APIRouter()
+    module.rest(SimpleNamespace(gateway=SimpleNamespace(channels=SimpleNamespace(_null_ts=[])), get_router=lambda kind, version=None: router))
+    app = FastAPI()
+    app.include_router(router)
+
+    @app.get("/ping")
+    async def ping():
+        return "pong"
+
+    with TestClient(app) as client, client.websocket_connect("/perspective") as websocket, ThreadPoolExecutor(max_workers=1) as executor:
+        websocket.send_bytes(b"view")
+        try:
+            assert entered.wait(timeout=2), "perspective never received the request"
+            assert executor.submit(client.get, "/ping").result(timeout=2).json() == "pong"
+        finally:
+            release.set()
+        assert websocket.receive_bytes() == b"reply to view"
 
 
 class TestLayoutMigration:
