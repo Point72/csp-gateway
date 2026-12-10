@@ -1,6 +1,6 @@
 from datetime import datetime
 
-import orjson
+import meteorjson
 from csp import ts
 from csp.impl.pulladapter import PullInputAdapter
 from csp.impl.wiring import py_pull_adapter_def
@@ -23,7 +23,7 @@ class JSONPullAdapterImpl(PullInputAdapter):
         self._file = open(self._filename)  # noqa: SIM115 -- handle spans adapter lifecycle, closed in stop()
         for line in self._file:
             self._next_row = line
-            json_dict = orjson.loads(line)
+            json_dict = meteorjson.loads(line)
             time_str = json_dict[_CSP_ENGINE_CYCLE_TIMESTAMP_FIELD]
             # since csp engine times are in utc we can just
             # drop the timezone info to compare it to start_time
@@ -41,7 +41,7 @@ class JSONPullAdapterImpl(PullInputAdapter):
             return None
 
         while True:
-            json_dict = orjson.loads(self._next_row)
+            json_dict = meteorjson.loads(self._next_row)
             time_str = json_dict[_CSP_ENGINE_CYCLE_TIMESTAMP_FIELD]
             time = datetime.fromisoformat(time_str).replace(tzinfo=None)
             try:

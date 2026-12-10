@@ -2,8 +2,8 @@ import hashlib
 from datetime import UTC, datetime, timedelta
 from enum import IntEnum
 
+import meteorjson
 import numpy as np
-import orjson
 import pytest
 from csp.typing import Numpy1DArray
 
@@ -60,7 +60,7 @@ def test_kafka_publish_serialization(benchmark, shape):
     output = benchmark.pedantic(serialize_records, rounds=3, iterations=1)
     assert len(output) == _COUNT
     assert all(encoded == output[0] for encoded in output)
-    decoded = orjson.loads(output[0])
+    decoded = meteorjson.loads(output[0])
     row = decoded[0] if shape == "list" else decoded
     assert row["x"] == 1
     assert row["timestamp"] == "2026-01-01T00:00:00+00:00"

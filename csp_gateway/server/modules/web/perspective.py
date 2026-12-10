@@ -13,7 +13,7 @@ from typing import (
 from urllib.parse import parse_qs
 
 import csp
-import orjson
+import meteorjson
 import pyarrow
 import pyarrow.json
 from csp import ts
@@ -79,7 +79,7 @@ def create_pyarrow_table(key_name, data, computed_index, arrow_schema, date_conv
         new_data.extend(flattened_items)
 
     # convert to arrow
-    json = b"\n".join(orjson.dumps(_) for _ in new_data)
+    json = b"\n".join(meteorjson.dumps(_) for _ in new_data)
     b = BytesIO()
     b.write(json)
     b.seek(0)
@@ -175,7 +175,7 @@ def migrate_perspective_layout(layout: str) -> str:
     is safe to apply to every configured layout on every startup.
     """
     try:
-        parsed = orjson.loads(layout)
+        parsed = meteorjson.loads(layout)
         if not isinstance(parsed, dict) or "viewers" not in parsed or "layout" in parsed or "panels" in parsed:
             return layout
 
@@ -204,7 +204,7 @@ def migrate_perspective_layout(layout: str) -> str:
             migrated["masters"] = masters
         if root is not None:
             migrated["layout"] = root
-        return orjson.dumps(migrated).decode()
+        return meteorjson.dumps(migrated).decode()
     except (AttributeError, TypeError, ValueError):
         return layout
 
@@ -666,12 +666,12 @@ class MountPerspectiveTables(GatewayModule):
                         raise HTTPException(status_code=413, detail="Layout is too large")
                 fields = parse_qs(body.decode("utf-8"), strict_parsing=True, max_num_fields=1)
                 layout = fields["layout"][0]
-                parsed = orjson.loads(layout)
+                parsed = meteorjson.loads(layout)
                 if not isinstance(parsed, dict) or not isinstance(parsed.get("layout"), dict) or not isinstance(parsed.get("panels"), dict):
                     raise TypeError
             except HTTPException:
                 raise
-            except (KeyError, TypeError, UnicodeDecodeError, ValueError, orjson.JSONDecodeError) as exc:
+            except (KeyError, TypeError, UnicodeDecodeError, ValueError, meteorjson.JSONDecodeError) as exc:
                 raise HTTPException(status_code=400, detail="Invalid layout") from exc
             return Response(
                 content=layout,
@@ -695,13 +695,13 @@ class MountPerspectiveTables(GatewayModule):
                     if len(body) > _MAX_SHARED_LAYOUT_BYTES:
                         raise HTTPException(status_code=413, detail="Layout is too large")
                 try:
-                    layout = orjson.loads(body)
-                except orjson.JSONDecodeError as exc:
+                    layout = meteorjson.loads(body)
+                except meteorjson.JSONDecodeError as exc:
                     raise HTTPException(status_code=400, detail="Invalid layout") from exc
                 if not isinstance(layout, dict) or not isinstance(layout.get("layout"), dict) or not isinstance(layout.get("panels"), dict):
                     raise HTTPException(status_code=400, detail="Invalid layout")
                 # Content-addressed, so sharing the same layout twice gives the same link.
-                layout_id = sha256(orjson.dumps(layout, option=orjson.OPT_SORT_KEYS)).hexdigest()[:16]
+                layout_id = sha256(meteorjson.dumps(layout, option=meteorjson.OPT_SORT_KEYS)).hexdigest()[:16]
                 self._shared_layouts[layout_id] = layout
                 self._shared_layouts.move_to_end(layout_id)
                 while len(self._shared_layouts) > _MAX_SHARED_LAYOUTS:

@@ -33,10 +33,10 @@ try:
 except ImportError:
     from pydantic import BaseModel
 try:
-    from orjson import JSONDecodeError, dumps as orjson_dumps, loads
+    from meteorjson import JSONDecodeError, dumps as orjson_dumps, loads
 
     def dumps(obj):
-        """Wrapper for orjson.dumps that returns a string instead of bytes."""
+        """Wrapper for meteorjson.dumps that returns a string instead of bytes."""
         return orjson_dumps(obj).decode("utf-8")
 
 except ImportError:

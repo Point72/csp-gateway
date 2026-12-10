@@ -2,7 +2,7 @@ from datetime import datetime, timedelta
 from typing import Annotated
 
 import csp
-import orjson
+import meteorjson
 import pytest
 from csp import ts
 
@@ -362,11 +362,11 @@ def test_switch_automatically_to_write(writing_start_type, tmpdir):
     with open(file) as json_file:
         items = list(json_file)
         assert len(items) == 2
-        json_dict_0 = orjson.loads(items[0])
+        json_dict_0 = meteorjson.loads(items[0])
         first_date = datetime.fromisoformat(json_dict_0[_CSP_ENGINE_CYCLE_TIMESTAMP_FIELD]).replace(tzinfo=None)
         assert first_date == datetime(2020, 1, 1)
 
-        json_dict_1 = orjson.loads(items[1])
+        json_dict_1 = meteorjson.loads(items[1])
         second_date = datetime.fromisoformat(json_dict_1[_CSP_ENGINE_CYCLE_TIMESTAMP_FIELD]).replace(tzinfo=None)
         assert second_date == (datetime(2020, 1, 1) + timedelta(days=365))
 
@@ -413,7 +413,7 @@ def test_overwrite_json(read_write_mode, tmpdir):
     with open(file) as json_file:
         items = list(json_file)
         assert len(items) == 1
-        json_dict = orjson.loads(items[0])
+        json_dict = meteorjson.loads(items[0])
         actual_date = datetime.fromisoformat(json_dict[_CSP_ENGINE_CYCLE_TIMESTAMP_FIELD]).replace(tzinfo=None)
 
         if read_write_mode is ReadWriteMode.READ_AND_WRITE:

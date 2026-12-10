@@ -6,7 +6,7 @@ from datetime import datetime
 from enum import Enum, auto
 from typing import Any, TypeVar
 
-import orjson
+import meteorjson
 import pyarrow.parquet as pq
 from csp.impl.pushadapter import PushInputAdapter
 from csp.impl.types.container_type_normalizer import ContainerTypeNormalizer
@@ -110,7 +110,7 @@ class FileReaderJson(FileReaderBase):
 
     def read_impl(self, src_path: str) -> list[Any]:
         with open(src_path, "rb") as f:
-            data = orjson.loads(f.read())
+            data = meteorjson.loads(f.read())
         if isinstance(data, list):
             res = data
         else:

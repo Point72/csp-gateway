@@ -8,7 +8,7 @@ from functools import cache
 from logging import getLogger
 from typing import Annotated, Any, Optional, Union, get_args, get_origin
 
-import orjson
+import meteorjson
 from csp import Enum as CspEnum
 from csp.impl.types.container_type_normalizer import ContainerTypeNormalizer
 from numpy import ndarray
@@ -348,7 +348,7 @@ class PerspectiveUtilityMixin:
                 log.warning(f"No serializer for {obj}, converting to ''")
                 return ""
 
-        json_obj = orjson.loads(self.to_json(_callback))
+        json_obj = meteorjson.loads(self.to_json(_callback))
         flat_obj = psp_flatten(json_obj)
         # csp enums subclass int, so `to_json` renders the members of an object array as their
         # values, never offering them to the callback above. The schema calls those columns str.

@@ -1,6 +1,6 @@
 import threading
 
-import orjson
+import meteorjson
 from typing_extensions import override
 
 from ..struct import GatewayStruct
@@ -36,7 +36,7 @@ class Controls(GatewayStruct):
         #  be removed when better to_json support is added.
         self.lock()
         if self.data_str == "":
-            self.data_str = orjson.dumps(self.data).decode()
+            self.data_str = meteorjson.dumps(self.data).decode()
         self.unlock()
 
     @override
