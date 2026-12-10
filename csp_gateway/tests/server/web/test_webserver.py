@@ -1,8 +1,10 @@
+import json
 import logging
 import os
 import os.path
 import pickle
 import runpy
+import threading
 import time
 import typing
 from importlib import import_module
@@ -15,6 +17,7 @@ from fastapi import FastAPI, Request, Security, WebSocket, security as native
 from fastapi.testclient import TestClient
 from packaging import version
 from starlette.requests import HTTPConnection
+from websockets.sync.client import connect
 
 from csp_gateway import (
     Filter,
@@ -1006,6 +1009,27 @@ def test_api_key_security_http_and_websocket_credentials(location, credential):
             assert websocket.receive_json() == {"token": credential or None}
         scheme = app.openapi()["components"]["securitySchemes"][type(dependency).__name__]
         assert scheme == {"type": "apiKey", "in": location, "name": "token"}
+
+
+def test_websockets_are_served_uncompressed(free_port):
+    gateway = Gateway(modules=[MountWebSocketRoutes()], channels=ExampleGatewayChannels(), settings=GatewaySettings(PORT=free_port))
+    gateway.start(rest=True, _in_test=True)
+    server = gateway.web_app._uvicorn_server
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    try:
+        deadline = time.monotonic() + 30
+        while not server.started:
+            assert time.monotonic() < deadline, "webserver never started"
+            time.sleep(0.05)
+        with connect(f"ws://127.0.0.1:{free_port}/api/v1/stream", compression="deflate") as websocket:
+            assert "sec-websocket-extensions" not in websocket.response.headers
+            websocket.send(json.dumps({"action": "subscribe", "channel": "heartbeat"}))
+            assert json.loads(websocket.recv(timeout=10)) == {"channel": "heartbeat", "data": "PING"}
+    finally:
+        server.should_exit = True
+        thread.join(timeout=10)
+        gateway.stop()
 
 
 @pytest.mark.parametrize("credential", [None, "", "wrong"])

@@ -716,6 +716,8 @@ class GatewayWebApp:
             loop="auto",
             http="auto",
             ws="auto",
+            # permessage-deflate compresses every frame on the event loop, stalling it for large Perspective views
+            ws_per_message_deflate=False,
             lifespan="auto",
             interface="auto",
             reload=False,
