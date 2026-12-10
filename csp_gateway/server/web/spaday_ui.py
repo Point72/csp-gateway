@@ -17,6 +17,7 @@ import asyncio
 import json
 import logging
 import math
+import re
 from collections.abc import Iterable
 from dataclasses import dataclass, field as _dc_field
 from hashlib import sha256
@@ -240,6 +241,7 @@ class _Contribution:
     component: Any
     order: int = 0
     label: str | None = None
+    name: str | None = None
 
 
 class ModelHandle:
@@ -336,7 +338,7 @@ class GatewayUI:
     def web_app(self) -> GatewayWebApp:
         return self._web_app
 
-    def add(self, region: Region, component: Any, *, order: int = 0, label: str | None = None) -> None:
+    def add(self, region: Region, component: Any, *, order: int = 0, label: str | None = None, name: str | None = None) -> None:
         """Inject a spaday `component` into a named shell `region`.
 
         This is the single contribution API. Multiple contributions to the same region render
@@ -356,8 +358,28 @@ class GatewayUI:
         `label` names the contribution for regions that present their panels as tabs (the bottom
         drawer). It is ignored elsewhere, and the drawer only tabs when every panel in it is
         labelled -- otherwise an unlabelled panel would get a blank tab.
+
+        In `Region.MAIN`, a contribution with a `name` is a panel of its own in the main layout,
+        open from the start and titled `label` (default: `name`). `tab_button` selects it by
+        `name`. Main contributions without a `name` share the workspace panel. The layout opens
+        on its first panel: the workspace if there is one, otherwise the first named panel by
+        `order`.
         """
-        self._regions.setdefault(Region(region), []).append(_Contribution(component=component, order=order, label=label))
+        region = Region(region)
+        if name is not None:
+            if region != Region.MAIN:
+                raise ValueError("name is only for contributions to the main region")
+            self._check_panel_name(name)
+        self._regions.setdefault(region, []).append(_Contribution(component=component, order=order, label=label, name=name))
+
+    def _check_panel_name(self, name: Any) -> None:
+        # The name is also a CSS custom property name
+        if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", name):
+            raise ValueError(f"panel name must be letters, digits, '_' or '-': {name!r}")
+        taken = {_WORKSPACE_TAB, _SEND_TAB, *(tab for _, tab, _, _, _ in self._tabs)}
+        taken.update(c.name for c in self._regions.get(Region.MAIN, []) if c.name)
+        if name in taken:
+            raise ValueError(f"main panel or tab already registered: {name}")
 
     def add_tab(
         self,
@@ -395,8 +417,7 @@ class GatewayUI:
         width ``stack_below`` (pixels), it goes below the anchor. Existing placement
         is preserved, and ``on_open`` runs after placement and selection.
         """
-        if any(existing == name for _, existing, _, _, _ in self._tabs):
-            raise ValueError(f"main tab already registered: {name}")
+        self._check_panel_name(name)
         if beside is not None and (not isinstance(beside, str) or not beside.strip() or beside == name):
             raise ValueError("beside must name another tab or workspace")
         if side not in {"left", "right", "top", "bottom"}:
@@ -542,6 +563,14 @@ class GatewayUI:
         items.sort(key=lambda t: t[0])
         labeled = [(label, component() if callable(component) else component) for _, label, component in items]
         return [(label, component) for label, component in labeled if component is not None]
+
+    @staticmethod
+    def _resolve_one(component: Any) -> Any:
+        return component() if callable(component) else component
+
+    @classmethod
+    def _resolve(cls, components: Iterable[Any]) -> list[Any]:
+        return [cls._resolve_one(component) for component in components]
 
     def perspective_panel(
         self,
@@ -968,14 +997,23 @@ class GatewayUI:
 
         return Column(selector, *channel_forms, status, gap="0.9rem").style(max_width="460px", margin="0 auto", padding="0.25rem")
 
-    def _main_content(self, workspace: Any, bottom_items: list, bottom_panels: list, bottom_tabbed: bool, bottom_label: str) -> Any:
-        """The main region: the workspace, plus any on-demand tabs opened beside it.
+    def _main_content(
+        self,
+        workspace: Any,
+        bottom_items: list,
+        bottom_panels: list,
+        bottom_tabbed: bool,
+        bottom_label: str,
+        panels: list[tuple[str, str, Any]] = (),
+    ) -> Any:
+        """The main region: the workspace and named panels, plus any on-demand tabs opened beside them.
 
-        Registered tabs (`add_tab`) and the send panel behind "+" share a regular-layout whose
-        layout starts as just the workspace. Opening a tab inserts its frame; the chrome only
-        exists while more than one tab is open, which `regular-layout-update` tracks in
-        `main_tabbed` to drive the solo-mode class. With nothing registered the main region is
-        exactly the plain workspace it was before tabs existed.
+        ``workspace`` is None when only named panels fill the main region. ``panels`` are
+        ``(name, label, component)`` for named main contributions, open from the start beside
+        the workspace. Registered tabs (`add_tab`) and the send panel behind "+" share the same
+        regular-layout and open on demand. The chrome only exists while more than one tab is
+        open, which `regular-layout-update` tracks in `main_tabbed` to drive the solo-mode
+        class. With only a workspace the main region is exactly the plain workspace.
         """
         tab_entries: list[tuple[str, str, Any, bool]] = [
             (name, label, component, closeable) for _, name, label, component, closeable in sorted(self._tabs, key=lambda t: t[0])
@@ -989,17 +1027,25 @@ class GatewayUI:
             else:
                 send_body = Column(*bottom_items, gap="1rem")
             tab_entries.append((_SEND_TAB, bottom_label, send_body.style(max_width="640px", margin="0 auto"), True))
-        if not tab_entries:
+        if not tab_entries and not panels:
             return workspace
 
-        names = {_WORKSPACE_TAB, *(name for name, _, _, _ in tab_entries)}
+        # Nothing reopens a closed workspace or main panel, so their close controls are hidden.
+        frames, titles, initial = [], [], []
+        if workspace is not None:
+            frames.append(RegularLayoutFrame(workspace, name=_WORKSPACE_TAB).prop("data-no-close", "true"))
+            titles.append(f'--regular-layout-{_WORKSPACE_TAB}--title: "Workspace"')
+            initial.append(_WORKSPACE_TAB)
+        for name, label, component in panels:
+            frames.append(RegularLayoutFrame(component, name=name, style="box-sizing: border-box").prop("data-no-close", "true"))
+            titles.append(f"--regular-layout-{name}--title: {json.dumps(label)}")
+            initial.append(name)
+
+        names = {*initial, *(name for name, _, _, _ in tab_entries)}
         for name, placement in self._tab_placements.items():
             if placement["beside"] not in names:
                 raise ValueError(f"tab {name!r} has unknown placement anchor {placement['beside']!r}")
 
-        # Nothing reopens a closed workspace, so its close control is hidden.
-        frames = [RegularLayoutFrame(workspace, name=_WORKSPACE_TAB).prop("data-no-close", "true")]
-        titles = [f'--regular-layout-{_WORKSPACE_TAB}--title: "Workspace"']
         for name, label, component, closeable in tab_entries:
             resolved = component() if callable(component) else component
             frame = RegularLayoutFrame(resolved, name=name, style="box-sizing: border-box", **self._tab_dimensions.get(name, {}))
@@ -1010,8 +1056,9 @@ class GatewayUI:
         open_count = cond(event_value("children"), 2, event_value("tabs.length"))
         self._store_seeds.setdefault("main_tabbed", False)
         return (
-            RegularLayout(*frames, layout={"type": "tab-layout", "tabs": [_WORKSPACE_TAB]})
+            RegularLayout(*frames, layout={"type": "tab-layout", "tabs": initial, "selected": 0})
             .prop("id", _MAIN_LAYOUT_ID)
+            .prop("data-home-tab", initial[0])
             .prop("data-tab-placements", json.dumps(self._tab_placements))
             .compute("data-active-tab", field("main_tab"))
             # Tabs open, select, and close, but drag-rearranging is disabled: the nested
@@ -1067,7 +1114,9 @@ class GatewayUI:
         bottom_label = "Channel data" if bottom_tabbed else "Send data to a channel"
         gutter_left = self._region(Region.GUTTER_LEFT)
         gutter_right = self._region(Region.GUTTER_RIGHT)
-        main_items = self._region(Region.MAIN)
+        main_contributions = sorted(self._regions.get(Region.MAIN, []), key=lambda c: c.order)
+        main_items = [c for c in self._resolve(c.component for c in main_contributions if not c.name) if c is not None]
+        panels = [(c.name, c.label or c.name, self._resolve_one(c.component)) for c in main_contributions if c.name]
         overlay_items = self._region(Region.OVERLAY)
 
         # Header-right built-ins: theme toggle, plus the drawer toggles when their drawers have content.
@@ -1093,13 +1142,13 @@ class GatewayUI:
 
         # Main content: the panel(s), full-bleed (the MAIN container is styled padding:0 below).
         if not main_items:
-            workspace: Any = element("div").style(padding="2rem").child(element("p").text("No UI panels are configured."))
+            workspace: Any = None if panels else element("div").style(padding="2rem").child(element("p").text("No UI panels are configured."))
         elif len(main_items) == 1:
             workspace = main_items[0]
         else:
             workspace = Column(*main_items, gap="1rem").style(height="100%")
 
-        main_content = self._main_content(workspace, bottom_drawer_items, bottom_drawer_panels, bottom_tabbed, bottom_label)
+        main_content = self._main_content(workspace, bottom_drawer_items, bottom_drawer_panels, bottom_tabbed, bottom_label, panels=panels)
 
         footer_logo_el = element("img", src=self.url(footer_logo), alt=title).style(height="1.2rem") if footer_logo else None
         footer_left = self._region(Region.FOOTER_LEFT, (-10, footer_logo_el))

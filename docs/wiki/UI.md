@@ -78,7 +78,17 @@ Component internals are shadow DOM and cannot be selected from an external style
 
 ### Main panels
 
-Register an on-demand panel from a module's `ui()` hook. Frame dimensions accept `px`, `rem`, `em`, or percentages of the main layout. `beside` refers to `workspace` or another registered main tab.
+A module adds a panel to the main layout with `app.add(Region.MAIN, ...)` and a `name`. The panel is open from the start and titled `label`. The Perspective workspace is the main contribution without a name, and the layout opens on it when it is present, otherwise on the first named panel by `order`.
+
+```python
+from spaday import element
+from spaday.components.shell import Region
+
+def ui(self, app):
+  app.add(Region.MAIN, element("div").text("Orders"), name="orders", label="Orders")
+```
+
+Register an on-demand panel, opened by a button, from a module's `ui()` hook. Frame dimensions accept `px`, `rem`, `em`, or percentages of the main layout. `beside` refers to `workspace` or another registered main tab.
 
 ```python
 from spaday import element
