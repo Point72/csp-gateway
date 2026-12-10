@@ -112,12 +112,14 @@ class Stage:
     ``owner`` is the identity key that identifies a user. When it is set, each staging area belongs to
     the user who created it, and a REST request only sees and changes that user's areas. Users whose
     identity matches every key in ``admin`` (an accepted value, or a list of them) see and change all
-    of them. See docs/wiki/Staging.md.
+    of them. With ``area_per_item``, each record is staged in a new area of its own, so it is released
+    or rejected on its own. See docs/wiki/Staging.md.
     """
 
-    def __init__(self, owner: str | None = None, admin: dict[str, Any] | None = None) -> None:
+    def __init__(self, owner: str | None = None, admin: dict[str, Any] | None = None, area_per_item: bool = False) -> None:
         self.owner = owner
         self.admin = admin or {}
+        self.area_per_item = area_per_item
 
 
 class Staging(GatewayStruct):
@@ -231,6 +233,8 @@ class _StageManager:
         # From `Stage(owner=..., admin=...)`
         self.owner_key: str | None = None
         self.admin: dict[str, Any] = {}
+        # From `Stage(area_per_item=...)`
+        self.area_per_item = False
 
     def owner_for(self, identity: dict[str, Any] | None) -> object:
         """The owner for a caller with ``identity``: None, meaning all staging areas, if there is no
@@ -455,6 +459,13 @@ class _StageManager:
             if struct is None:
                 # None, None or None, []: create a new empty staging
                 area = areas.new()
+                return [area.id]
+
+            if self.area_per_item:
+                if staging_ids is not None:
+                    raise ValueError("Each record staged on this channel gets its own area")
+                area = areas.new()
+                area.add(struct, principal)
                 return [area.id]
 
             if staging_ids is None:
