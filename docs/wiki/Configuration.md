@@ -139,6 +139,35 @@ port: 8000
 
 We see that we are extending the example `demo.yaml` and setting the `port` value. You can see the local [`demo.yaml`](https://github.com/Point72/csp-gateway/blob/main/csp_gateway/server/demo/config/demo.yaml) and the template [`demo.yaml`](https://github.com/Point72/csp-gateway/blob/main/csp_gateway/server/config/gateway/demo.yaml) in the codebase.
 
+## Deferring the graph
+
+The `start` group holds the arguments to `Gateway.start`.
+A deferred graph is built, and the web server started, but the graph does not run yet.
+The UI, docs, logs, and `controls` routes work as usual; routes that read or write channels return `503` until the graph runs, `controls/heartbeat` returns `503` with `status` `waiting` or `stopped`, and websocket connections are closed with code `1013` (try again later).
+
+A `starttime` in the future defers the graph until then, either as a time or as a delay:
+
+```yaml
+start:
+  realtime: True
+  rest: True
+  ui: True
+  starttime: ${now:%Y-%m-%d}T09:30:00  # or a delay such as "00:30:00" (a number is seconds)
+  # Optional: a runtime counted from the graph start, or a time such as ${now:%Y-%m-%d}T17:30:00
+  endtime: "08:00:00"
+  # Shut the web server down when the graph stops: always, error (only if it raised), or never
+  shutdown_on_graph_exit: error
+```
+
+With the web server running, times without a timezone are local time, and a time-of-day-like string such as `"08:00:00"` is a duration.
+A `starttime` that has already passed starts the graph immediately, catching up from `starttime` before running in realtime, as `csp` does.
+Without a `starttime`, `defer: True` waits for `POST /controls/start`.
+
+`POST /controls/start` runs a deferred graph before its `starttime`, and `POST /controls/stop` stops it (both from [`MountControls`](Modules#mountcontrols)).
+Once stopped, the graph cannot be started again without restarting the process.
+For a deferred graph, the default `shutdown_on_graph_exit: error` leaves the web server running after the graph stops normally, until `POST /controls/shutdown`, while a graph that raises shuts the process down so a supervisor can restart it.
+Otherwise the default is `always`, which shuts the web server down with the graph, as before.
+
 ## Putting it all together
 
 What is the point of all this configuration? There are a number of key benefits.

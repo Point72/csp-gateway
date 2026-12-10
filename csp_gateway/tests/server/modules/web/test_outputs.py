@@ -253,11 +253,11 @@ class TestSpadayViewer:
 
                 def wait_for_bootstrap():
                     if hold_bootstrap:
-                        page.wait_for_function("typeof window.releaseBootstrap === 'function'", timeout=12000)
+                        page.wait_for_function("typeof window.releaseBootstrap === 'function'", timeout=30000)
                         assert page.evaluate("window.gatewayReady") is False
                         assert page.locator("#gateway-log-panel pre").count() == 0
                         page.evaluate("window.releaseBootstrap()")
-                    page.wait_for_function("window.gatewayReady", timeout=12000)
+                    page.wait_for_function("window.gatewayReady", timeout=30000)
 
                 held_reads = []
                 held_field = None

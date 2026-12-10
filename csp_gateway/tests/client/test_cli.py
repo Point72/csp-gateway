@@ -165,6 +165,8 @@ class TestBuiltInCommands:
             (["stage", "clear", "ch", "--id", "a"], ("stage_clear", ("ch",), {"staging_ids": ["a"]})),
             (["stage", "release", "ch"], ("stage_release", ("ch",), {"staging_ids": None})),
             (["stage", "release", "ch", "--all"], ("stage_release", ("ch",), {"staging_ids": []})),
+            (["stage", "reject", "ch"], ("stage_reject", ("ch",), {"staging_ids": None})),
+            (["stage", "reject", "ch", "--id", "a"], ("stage_reject", ("ch",), {"staging_ids": ["a"]})),
         ],
     )
     def test_stage(self, argv, expected):

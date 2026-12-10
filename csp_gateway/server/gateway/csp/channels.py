@@ -137,7 +137,8 @@ def _get_ts_pydantic_field_type(outer_type):
         is_list = get_origin(normalized_type) is list
         if is_list:
             ts_type = get_args(normalized_type)[0]
-        if not isinstance(ts_type, type) or (not is_gateway_struct_like(ts_type) and not issubclass(ts_type, State)):
+        # Plain pydantic models are served by the web APIs too; they are only left out of snapshots
+        if not isinstance(ts_type, type) or not issubclass(ts_type, (BaseModel, State)):
             # if not issubclass(ts_type, csp.Struct):
             #     raise Exception(
             #         "GatewayChannels instances can only contain timeseries of GatewayStruct, got: {}".format(
@@ -197,6 +198,7 @@ class ChannelsMetaclass(ModelMetaclass):
         ts_pydantic_field_types = {}
         declared_states: dict[str, _StateSpec] = {}
         declared_stages: list[str] = []
+        stage_options: dict[str, Stage] = {}
         for field_name, field_type in cls.model_fields.items():
             # Validate that timeseries types contain structs or list of structs
             outer_type = field_type.annotation
@@ -219,9 +221,11 @@ class ChannelsMetaclass(ModelMetaclass):
                     )
                 elif isinstance(meta, Stage) and field_name not in declared_stages:
                     declared_stages.append(field_name)
+                    stage_options[field_name] = meta
 
         cls._declared_states = declared_states
         cls._declared_stages = declared_stages
+        cls._declared_stage_options = stage_options
 
         ts_pydantic_field_types[_CSP_ENGINE_CYCLE_TIMESTAMP_FIELD] = (datetime | None, None)
         dynamic_pydantic_model = create_model("_snapshot_model", __base__=_SnapshotModelBaseClass, **ts_pydantic_field_types)
@@ -251,6 +255,7 @@ class Channels(BaseModel, metaclass=ChannelsMetaclass):
 
     # Populated by ChannelsMetaclass from Annotated[ts[X], Stage()] markers.
     _declared_stages: list[str] = []
+    _declared_stage_options: dict[str, Stage] = {}
 
     model_config = {"arbitrary_types_allowed": True}  # (for FeedbackOutputDef)
 
@@ -583,6 +588,9 @@ class Channels(BaseModel, metaclass=ChannelsMetaclass):
                 self._stage_batched.add(field_name)
 
             stage, push_adapter, event_adapter = build_staging_node(element_type, field_name, batched=batched)
+            options = self.__class__._declared_stage_options.get(field_name)
+            if options is not None:
+                stage.owner_key, stage.admin, stage.area_per_item = options.owner, options.admin, options.area_per_item
             self._stages[field_name] = stage
             self._stage_triggers[field_name] = push_adapter
             self._stage_events[field_name] = event_adapter
@@ -1235,13 +1243,13 @@ class Channels(BaseModel, metaclass=ChannelsMetaclass):
     # Staging API
     # ------------------------------------------------------------------
 
-    def set_stage(self, field: str) -> None:
+    def set_stage(self, field: str, owner: str | None = None, admin: dict[str, Any] | None = None, area_per_item: bool = False) -> None:
         """Enable staging mode for a channel.
 
         Once staging is enabled, the channel gains stage_add/stage_remove/
         stage_release/stage_list/stage_lookup methods. On a ``ts[List[T]]`` channel each
         released staging ticks once with its items as the list; otherwise each released
-        item ticks on its own.
+        item ticks on its own. ``owner``, ``admin``, and ``area_per_item`` work as they do on ``Stage``.
 
         Must be called during module connect (before finalization).
         """
@@ -1269,6 +1277,7 @@ class Channels(BaseModel, metaclass=ChannelsMetaclass):
             self._stage_batched.add(field)
 
         stage, push_adapter, event_adapter = build_staging_node(element_type, field, batched=batched)
+        stage.owner_key, stage.admin, stage.area_per_item = owner, admin or {}, area_per_item
         self._stages[field] = stage
         self._stage_triggers[field] = push_adapter
         self._stage_events[field] = event_adapter
@@ -1309,6 +1318,16 @@ class Channels(BaseModel, metaclass=ChannelsMetaclass):
             raise NoProviderException(f"No staging enabled for channel: {field}")
         apply_stage_requests(requests, self, field)
 
+    def stage_owner(self, field: str, identity: dict[str, Any] | None) -> Any:
+        """The ``owner`` to pass to the staging methods for a caller with ``identity`` on ``field``.
+
+        None, meaning all staging areas, unless the channel was staged with ``owner`` and the identity
+        does not match its ``admin``. Raises PermissionError if the identity lacks the ``owner`` key.
+        """
+        if field not in self._stages:
+            raise NoProviderException(f"No staging enabled for channel: {field}")
+        return self._stages[field].owner_for(identity)
+
     def staged_channels(self) -> list[str]:
         """Return list of channel names that have staging enabled."""
         return list(self._stages.keys())
@@ -1318,49 +1337,61 @@ class Channels(BaseModel, metaclass=ChannelsMetaclass):
         field: str,
         struct: Any = None,
         staging_ids: list[str] | None = None,
+        owner: Any = None,
+        principal: str = "",
     ) -> list[str]:
         """Add a struct to staging area(s) for a channel.
 
         Items must have a non-null, hashable id; otherwise ValueError is raised before any change.
+        ``principal`` is recorded as the struct's submitter.
 
         See docs/wiki/Staging.md for full semantics.
         """
         if field not in self._stages:
             raise NoProviderException(f"No staging enabled for channel: {field}")
-        return self._stages[field].stage_add(struct, staging_ids)
+        return self._stages[field].stage_add(struct, staging_ids, owner, principal)
 
     def stage_remove(
         self,
         field: str,
         struct: Any = None,
         staging_ids: list[str] | None = None,
+        owner: Any = None,
+        principal: str = "",
+        check: Any = None,
     ) -> list[str]:
         """Remove struct(s) from staging area(s).
 
         Items must have a non-null, hashable id; otherwise ValueError is raised before any change.
+        ``check``, if given, is called with a list of ``(item, submitter)`` pairs for the items removed,
+        and if it raises, nothing is removed.
 
         See docs/wiki/Staging.md for full semantics.
         """
         if field not in self._stages:
             raise NoProviderException(f"No staging enabled for channel: {field}")
-        return self._stages[field].stage_remove(struct, staging_ids)
+        return self._stages[field].stage_remove(struct, staging_ids, owner, principal, check)
 
     def stage_release(
         self,
         field: str,
         staging_ids: list[str] | None = None,
+        owner: Any = None,
+        principal: str = "",
+        check: Any = None,
     ) -> dict[str, list[Any]]:
         """Release staged structs into the channel.
 
         On a ``ts[List[T]]`` channel each staging is pushed as one list tick; otherwise
-        items are pushed individually.
+        items are pushed individually. ``principal`` is recorded as the approver, and ``check`` works
+        as it does for ``stage_reject``.
         Returns dict mapping staging_id -> list of released structs.
         """
         if field not in self._stages:
             raise NoProviderException(f"No staging enabled for channel: {field}")
 
         stage = self._stages[field]
-        released = stage.stage_release(staging_ids)
+        released = stage.stage_release(staging_ids, owner, principal, check)
 
         push_adapter = self._stage_triggers[field]
         for items in released.values():
@@ -1373,10 +1404,29 @@ class Channels(BaseModel, metaclass=ChannelsMetaclass):
 
         return released
 
+    def stage_reject(
+        self,
+        field: str,
+        staging_ids: list[str] | None = None,
+        owner: Any = None,
+        principal: str = "",
+        check: Any = None,
+    ) -> dict[str, list[Any]]:
+        """Drop staging areas without releasing them. No ids rejects every staging area.
+
+        ``principal`` is recorded as the approver. ``check``, if given, is called with a list of
+        ``(item, submitter)`` for the items to be rejected before anything changes, and raises to stop.
+        Returns dict mapping staging_id -> list of rejected structs.
+        """
+        if field not in self._stages:
+            raise NoProviderException(f"No staging enabled for channel: {field}")
+        return self._stages[field].stage_reject(staging_ids, owner, principal, check)
+
     def stage_list(
         self,
         field: str,
         staging_id: str | None = None,
+        owner: Any = None,
     ) -> list[str]:
         """List staging IDs for a channel.
 
@@ -1384,12 +1434,13 @@ class Channels(BaseModel, metaclass=ChannelsMetaclass):
         """
         if field not in self._stages:
             raise NoProviderException(f"No staging enabled for channel: {field}")
-        return self._stages[field].stage_list(staging_id)
+        return self._stages[field].stage_list(staging_id, owner)
 
     def stage_lookup(
         self,
         field: str,
         staging_id: str | None = None,
+        owner: Any = None,
     ) -> dict[str, list[Any]]:
         """Look up contents of staging area(s).
 
@@ -1397,7 +1448,7 @@ class Channels(BaseModel, metaclass=ChannelsMetaclass):
         """
         if field not in self._stages:
             raise NoProviderException(f"No staging enabled for channel: {field}")
-        return self._stages[field].stage_lookup(staging_id)
+        return self._stages[field].stage_lookup(staging_id, owner)
 
     def _check(self, field: str, where: dict, kind: str, indexer: str | int | None = None) -> None:
         if (field, indexer) not in where:

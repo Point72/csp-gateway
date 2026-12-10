@@ -5,9 +5,11 @@ from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel
 
 from csp_gateway.utils import NoProviderException
+from csp_gateway.utils.struct.base import claim_lookup, incoming
 
+from ..authorization import require
 from ..utils import get_default_responses
-from .shared import _validate_batch_size, get_fully_qualified_type_name, prepare_response
+from .shared import _validate_batch_size, get_fully_qualified_type_name, prepare_response, response_model_for
 
 log = logging.getLogger(__name__)
 
@@ -42,7 +44,7 @@ def add_send_routes(
 
     if subroute_key:
 
-        def send(key: subroute_key, data: list_model | base_model, request: Request) -> list_model:  # type: ignore[valid-type]
+        def send(key: subroute_key, data: incoming(list_model | base_model), request: Request) -> list_model:  # type: ignore[valid-type]
             """
             Send data to a dictionary basket channel, where `key` is the key of the dictionary basket.
             If such a key does not exist or is not mounted, this endpoint will raise a `404` error.
@@ -56,30 +58,32 @@ def add_send_routes(
 
             if not isinstance(data, list):
                 data = [data]
-
-            if len(data):
-                # send to the edge
-                try:
-                    if is_list_model:
-                        # send as a list
-                        request.app.gateway.channels.send(
-                            getattr(request.app.gateway.channels_model, field),
-                            data,
-                            key,
-                        )
-                    else:
-                        # unroll and send individually
-                        for datum in data:
+            require(request, "send", field, data)
+            # Registered for lookup only if the send goes through; an id in use is a 409
+            with claim_lookup(data):
+                if len(data):
+                    # send to the edge
+                    try:
+                        if is_list_model:
+                            # send as a list
                             request.app.gateway.channels.send(
                                 getattr(request.app.gateway.channels_model, field),
-                                datum,
+                                data,
                                 key,
                             )
-                except NoProviderException:
-                    raise HTTPException(
-                        status_code=404,
-                        detail=f"Channel not found: {field}/{key}",
-                    )
+                        else:
+                            # unroll and send individually
+                            for datum in data:
+                                request.app.gateway.channels.send(
+                                    getattr(request.app.gateway.channels_model, field),
+                                    datum,
+                                    key,
+                                )
+                    except NoProviderException:
+                        raise HTTPException(
+                            status_code=404,
+                            detail=f"Channel not found: {field}/{key}",
+                        )
 
             # Emit the pydantic model back as it
             # will now have the `id` and `timestamp`
@@ -88,35 +92,40 @@ def add_send_routes(
         api_router.post(
             f"/{field}/{{key:path}}",
             responses=get_default_responses(),
+            response_model=response_model_for(list_model),
             name=f"Send {field} by key",
             openapi_extra={"type_": fq_type_name} if fq_type_name else None,
         )(send)
         api_router.post(
             "/{}/{{key:path}}".format(field.replace("_", "-")),
             responses=get_default_responses(),
+            response_model=response_model_for(list_model),
             name=f"Send {field} by key",
             include_in_schema=False,
         )(send)
 
-        def send(data: dict[subroute_key, model], request: Request) -> list_model:  # type: ignore[valid-type]
+        def send(data: incoming(dict[subroute_key, model]), request: Request) -> list_model:  # type: ignore[valid-type]
             log.debug(f"send: {data}")
 
             # Throw 404 if not a supported channel
             if not hasattr(request.app.gateway.channels, field):
                 raise HTTPException(status_code=404, detail=f"Channel not found: {field}")
 
-            # send to the edge
-            try:
-                # send as a list
-                request.app.gateway.channels.send(
-                    getattr(request.app.gateway.channels_model, field),
-                    data,
-                )
-            except NoProviderException:
-                raise HTTPException(
-                    status_code=404,
-                    detail=f"Channel not found: {field}",
-                )
+            require(request, "send", field, [item for value in data.values() for item in (value if isinstance(value, list) else [value])])
+            # Registered for lookup only if the send goes through; an id in use is a 409
+            with claim_lookup(data):
+                # send to the edge
+                try:
+                    # send as a list
+                    request.app.gateway.channels.send(
+                        getattr(request.app.gateway.channels_model, field),
+                        data,
+                    )
+                except NoProviderException:
+                    raise HTTPException(
+                        status_code=404,
+                        detail=f"Channel not found: {field}",
+                    )
 
             # Emit the pydantic model back as it
             # will now have the `id` and `timestamp`
@@ -125,23 +134,25 @@ def add_send_routes(
         api_router.post(
             f"/{field}",
             responses=get_default_responses(),
+            response_model=response_model_for(list_model),
             name=f"Send {field}",
             openapi_extra={"type_": fq_type_name} if fq_type_name else None,
         )(send)
         api_router.post(
             "/{}".format(field.replace("_", "-")),
             responses=get_default_responses(),
+            response_model=response_model_for(list_model),
             name=f"Send {field}",
             include_in_schema=False,
         )(send)
 
     elif model:
 
-        def send(data: list_model | base_model, request: Request) -> list_model:  # type: ignore[misc, valid-type]
+        def send(data: incoming(list_model | base_model), request: Request) -> list_model:  # type: ignore[misc, valid-type]
             """
             Send data to a non-basket channel. This endpoint can accept either a single element, or a list of elements.
             A list of elements will be returned with `id` and `timestamp` fields assigned.
-            Users should not provide `id` or `timestamp` fields as these will be ignored.
+            Records may carry their own `id`; one already in lookup for another record is a `409`, and nothing is sent.
             """
 
             log.debug(f"send: {data}")
@@ -152,28 +163,30 @@ def add_send_routes(
 
             if not isinstance(data, list):
                 data = [data]
-
-            if len(data):
-                # send to the edge
-                try:
-                    if is_list_model:
-                        # send as a list
-                        request.app.gateway.channels.send(
-                            getattr(request.app.gateway.channels_model, field),
-                            data,
-                        )
-                    else:
-                        # unroll and send individually
-                        for datum in data:
+            require(request, "send", field, data)
+            # Registered for lookup only if the send goes through; an id in use is a 409
+            with claim_lookup(data):
+                if len(data):
+                    # send to the edge
+                    try:
+                        if is_list_model:
+                            # send as a list
                             request.app.gateway.channels.send(
                                 getattr(request.app.gateway.channels_model, field),
-                                datum,
+                                data,
                             )
-                except NoProviderException:
-                    raise HTTPException(
-                        status_code=404,
-                        detail=f"Channel not found: {field}",
-                    )
+                        else:
+                            # unroll and send individually
+                            for datum in data:
+                                request.app.gateway.channels.send(
+                                    getattr(request.app.gateway.channels_model, field),
+                                    datum,
+                                )
+                    except NoProviderException:
+                        raise HTTPException(
+                            status_code=404,
+                            detail=f"Channel not found: {field}",
+                        )
 
             # Emit the pydantic model back as it
             # will now have the `id` and `timestamp`
@@ -182,12 +195,14 @@ def add_send_routes(
         api_router.post(
             f"/{field}",
             responses=get_default_responses(),
+            response_model=response_model_for(list_model),
             name=f"Send {field}",
             openapi_extra={"type_": fq_type_name} if fq_type_name else None,
         )(send)
         api_router.post(
             "/{}".format(field.replace("_", "-")),
             responses=get_default_responses(),
+            response_model=response_model_for(list_model),
             name=f"Send {field}",
             include_in_schema=False,
         )(send)

@@ -285,3 +285,54 @@ def test_stage_routes_full_lifecycle(free_port):
         assert staging_id not in response.json()
     finally:
         gateway.stop()
+
+
+def test_reject_drops_a_staging_without_releasing_it(plain_stage_client, received_orders):
+    (staging_id,) = plain_stage_client.post("/api/v1/stage/orders", json={"id": "o1", "symbol": "AAPL"}).json()
+    response = plain_stage_client.post(f"/api/v1/stage/orders/reject?id={staging_id}")
+    assert response.status_code == 200
+    assert [record["symbol"] for record in response.json()[staging_id]] == ["AAPL"]
+    assert plain_stage_client.get("/api/v1/stage/orders").json() == []
+    # The channel sees only what is released afterwards
+    plain_stage_client.post("/api/v1/stage/orders", json={"id": "o2", "symbol": "GOOG"})
+    assert plain_stage_client.patch("/api/v1/stage/orders").status_code == 200
+    assert received_orders.get(timeout=5).symbol == "GOOG"
+
+
+def test_reject_without_ids_rejects_every_staging_on_the_hyphenated_route(plain_stage_client):
+    plain_stage_client.post("/api/v1/stage/gateway-orders", json={"symbol": "AAPL"})
+    plain_stage_client.post("/api/v1/stage/gateway-orders")
+    response = plain_stage_client.post("/api/v1/stage/gateway-orders/reject")
+    assert response.status_code == 200
+    assert sorted(len(records) for records in response.json().values()) == [0, 1]
+    assert plain_stage_client.get("/api/v1/stage/gateway_orders").json() == []
+
+
+class AreaPerItemModule(GatewayModule):
+    def connect(self, channels: StageChannels) -> None:
+        channels.set_channel(StageChannels.orders, csp.null_ts(StageOrder))
+        channels.set_stage(StageChannels.orders, area_per_item=True)
+
+    def shutdown(self) -> None:
+        pass
+
+
+def test_stage_post_with_id_is_400_when_area_per_item(free_port):
+    gateway = StageGateway(
+        modules=[AreaPerItemModule(), MountRestRoutes(force_mount_all=True)],
+        channels=StageChannels(),
+        settings=GatewaySettings(PORT=free_port),
+    )
+    gateway.start(rest=True, _in_test=True)
+    client = TestClient(gateway.web_app.get_fastapi())
+    try:
+        first = client.post("/api/v1/stage/orders", json={"symbol": "AAPL"})
+        second = client.post("/api/v1/stage/orders", json={"symbol": "MSFT"})
+        assert first.status_code == second.status_code == 200
+        assert first.json().keys() != second.json().keys()
+        sid = next(iter(first.json()))
+        response = client.post(f"/api/v1/stage/orders?id={sid}", json={"symbol": "IBM"})
+        assert response.status_code == 400
+        assert "its own area" in response.json()["detail"]
+    finally:
+        gateway.stop()

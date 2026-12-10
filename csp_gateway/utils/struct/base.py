@@ -1,12 +1,16 @@
 import inspect
-from collections.abc import Callable
+import threading
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from typing import Annotated, Any, ClassVar, Literal, Optional, Self, TypeVar
 
-from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationInfo, field_serializer, model_serializer, model_validator
+from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationInfo, WrapValidator, field_serializer, model_serializer, model_validator
 from pydantic_core import SchemaSerializer, core_schema
 
+from ..exceptions import LookupConflict
 from ..id_generator import get_counter
+from .enum_serialization import enum_names_annotation
 from .psp import PerspectiveUtilityMixin, model_metadata
 
 IdType = str
@@ -27,9 +31,12 @@ __all__ = (
     "IdType",
     "ValidatorFn",
     "ValidatorMode",
+    "claim_lookup",
     "global_lookup",
+    "incoming",
     "is_gateway_struct_like",
     "type_adapter_for",
+    "validate_incoming",
 )
 
 T = TypeVar("T")
@@ -46,6 +53,11 @@ _validator_registry_version = 0
 
 _CONSTRUCTION = "csp_gateway_construction"
 _FIELD_VALUES = "csp_gateway_field_values"
+# Validation context for records arriving from a client, which are registered for lookup only once accepted
+_INCOMING = "csp_gateway_incoming"
+
+# Held while a client's records are checked against the registry and registered
+_CLAIM_LOCK = threading.Lock()
 
 # Core-schema metadata key marking a schema this class has already wrapped.
 _WRAPPED_MARKER = "csp_gateway_validated"
@@ -53,8 +65,70 @@ _WRAPPED_MARKER = "csp_gateway_validated"
 # Serialization-context key asking the timestamp serializer to keep the stored offset.
 _PRESERVE_TZ = "csp_gateway_preserve_tz"
 
-# FastAPI collects component schemas under #/components/schemas.
-_REF_TEMPLATE = "#/components/schemas/{model}"
+
+def _records(value: Any) -> Iterator["GatewayLookupMixin"]:
+    """The structs in `value` (a struct, or a list or dict of them), with the structs nested in each."""
+    if isinstance(value, (list, tuple)):
+        for item in value:
+            yield from _records(item)
+    elif isinstance(value, dict):
+        for item in value.values():
+            yield from _records(item)
+    elif isinstance(value, GatewayLookupMixin):
+        yield value
+        for name in type(value).model_fields:
+            yield from _records(getattr(value, name, None))
+
+
+@contextmanager
+def claim_lookup(value: Any) -> Iterator[None]:
+    """Register a client's records for lookup while the caller accepts them.
+
+    For records validated with `incoming`. Raises `LookupConflict`, registering none of them, if any id is
+    already registered to another record or is used twice. If the `with` body raises, the records are
+    unregistered again, so a rejected request leaves lookup as it was.
+    """
+    records = [record for record in _records(value) if getattr(type(record), "_include_in_lookup", True) and getattr(record, "id", None) is not None]
+    with _CLAIM_LOCK:
+        claimed: dict[Any, Any] = {}
+        for record in records:
+            other = claimed.get(record.id, _global_registry.get(record.id))
+            if other is not None and other is not record:
+                raise LookupConflict(f"id already in use: {record.id}")
+            claimed[record.id] = record
+        for record in records:
+            record._register()
+    try:
+        yield
+    except BaseException:
+        with _CLAIM_LOCK:
+            for record in records:
+                record._unregister()
+        raise
+
+
+_INCOMING_ADAPTERS: dict = {}
+
+
+def validate_incoming(typ: Any, value: Any) -> Any:
+    """Validate a client's `value` as `typ`, as `incoming` does."""
+    adapter = _INCOMING_ADAPTERS.get(typ)
+    if adapter is None:
+        adapter = _INCOMING_ADAPTERS[typ] = TypeAdapter(typ)
+    return adapter.validate_python(value, context={_INCOMING: True})
+
+
+def incoming(typ: Any) -> Any:
+    """`typ` annotated to validate a client's request body without registering it for lookup.
+
+    The client's ids are kept. Wrap accepting new records in `claim_lookup`; a body that only names an
+    existing record (one to remove) is never registered. The JSON schema is that of `typ`.
+    """
+
+    def validate(value: Any, handler: Any) -> Any:
+        return validate_incoming(typ, value)
+
+    return Annotated[typ, WrapValidator(validate)]
 
 
 def global_lookup(id: IdType, cls: type[T] | None = None) -> T | None:
@@ -109,11 +183,22 @@ class GatewayLookupMixin:
 
     def model_post_init(self, context: Any, /) -> None:
         super().model_post_init(context)
-        if not (isinstance(context, dict) and context.get(_FIELD_VALUES, False)) and getattr(type(self), "_include_in_lookup", True):
+        if not (isinstance(context, dict) and (context.get(_FIELD_VALUES, False) or context.get(_INCOMING))):
+            self._register()
+
+    def _register(self) -> None:
+        if getattr(type(self), "_include_in_lookup", True):
             id = getattr(self, "id", None)
             if id is not None:
                 _global_registry[id] = self
                 _class_registry[(type(self), id)] = self
+
+    def _unregister(self) -> None:
+        id = getattr(self, "id", None)
+        if _global_registry.get(id) is self:
+            del _global_registry[id]
+        if _class_registry.get((type(self), id)) is self:
+            del _class_registry[(type(self), id)]
 
     @classmethod
     def omit_from_lookup(cls, omit=True):
@@ -469,7 +554,12 @@ class GatewayStruct(
         caller set from one that defaulted.
         """
         relaxed = set()
+        enums_changed = False
         for name, field in cls.model_fields.items():
+            annotation = enum_names_annotation(field.annotation)
+            if annotation != field.annotation:
+                field.annotation = annotation
+                enums_changed = True
             if field.is_required():
                 # Nullable, not merely defaulted: csp accepted an explicit ``None`` for a field it had
                 # no value for, and callers pass one to mean "absent". Constraints stay attached to the
@@ -491,7 +581,7 @@ class GatewayStruct(
         # A field relaxed on a base class is still implicit here.
         inherited = frozenset().union(*(getattr(base, "__gateway_implicit_fields__", frozenset()) for base in cls.__mro__[1:]))
         cls.__gateway_implicit_fields__ = frozenset(relaxed) | (inherited & cls.model_fields.keys())
-        if relaxed:
+        if relaxed or enums_changed:
             cls.model_rebuild(force=True, raise_errors=False)
 
     def _implicitly_unset(self) -> set[str]:
@@ -560,14 +650,14 @@ class GatewayStruct(
 
     @classmethod
     def __get_pydantic_json_schema__(cls, core_schema_, handler):
-        json_schema = handler(core_schema_)
-        # `_drop_implicitly_unset` is a wrap serializer, which leaves pydantic unable to describe the
-        # serialized shape -- it degrades to a bare object, and FastAPI then documents every endpoint
-        # that returns a struct as `additionalProperties: true`. Serializing only ever omits fields,
-        # so the validated shape describes it.
-        if handler.mode == "serialization" and "properties" not in json_schema:
-            json_schema.update(cls.model_json_schema(mode="validation", ref_template=_REF_TEMPLATE))
-        return json_schema
+        if handler.mode == "serialization":
+            schema, model = _unwrap_copy(core_schema_)
+            if model.get("serialization", {}).get("function") is GatewayStruct._drop_implicitly_unset:
+                # This wrapper only omits unset fields. Describe the underlying serializers so
+                # enum names and reference definitions match the actual JSON output.
+                del model["serialization"]
+                return handler(schema)
+        return handler(core_schema_)
 
     @classmethod
     def metadata(cls, typed: bool = False) -> dict[str, Any]:

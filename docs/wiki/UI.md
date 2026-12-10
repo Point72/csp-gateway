@@ -40,6 +40,7 @@ modules:
 The rightmost top bar button opens the settings drawer. Depending on your server configuration, this has one or more [Controls](MountControls).
 
 - _"Big Red Button"_: Shut down the backend `Gateway` server
+- Start Graph / Stop Graph: start a [deferred](Configuration#deferring-the-graph) graph, or stop the graph. Each is disabled when it does not apply: Start only works while the graph is waiting to start, and Stop while it is waiting or running
 - Email: if your server settings have an email contact, this will generate a `mailto:` link
 - Logs: if your server includes the [`MountOutputsFolder`](MountOutputsFolder) module, this will link to an integrated log and configuration viewer
 - Graph View: if your server includes the [`MountChannelsGraph`](MountChannelsGraph) module, this will link to an integrated graph viewer
@@ -77,7 +78,17 @@ Component internals are shadow DOM and cannot be selected from an external style
 
 ### Main panels
 
-Register an on-demand panel from a module's `ui()` hook. Frame dimensions accept `px`, `rem`, `em`, or percentages of the main layout. `beside` refers to `workspace` or another registered main tab.
+A module adds a panel to the main layout with `app.add(Region.MAIN, ...)` and a `name`. The panel is open from the start and titled `label`. The Perspective workspace is the main contribution without a name, and the layout opens on it when it is present, otherwise on the first named panel by `order`.
+
+```python
+from spaday import element
+from spaday.components.shell import Region
+
+def ui(self, app):
+  app.add(Region.MAIN, element("div").text("Orders"), name="orders", label="Orders")
+```
+
+Register an on-demand panel, opened by a button, from a module's `ui()` hook. Frame dimensions accept `px`, `rem`, `em`, or percentages of the main layout. `beside` refers to `workspace` or another registered main tab.
 
 ```python
 from spaday import element

@@ -8,14 +8,16 @@ See docs/wiki/Staging.md for the full API specification.
 
 import json
 import logging
+from typing import Annotated
 
 from fastapi import APIRouter, Body, HTTPException, Query, Request
 from fastapi.responses import Response
 from pydantic import BaseModel
 
 from csp_gateway.utils import NoProviderException
-from csp_gateway.utils.struct.base import type_adapter_for
+from csp_gateway.utils.struct.base import claim_lookup, incoming, type_adapter_for
 
+from ..authorization import require
 from ..utils import get_default_responses
 
 log = logging.getLogger(__name__)
@@ -48,7 +50,8 @@ def add_stage_routes(
     def stage_add(
         request: Request,
         id: str | None = Query(None, description="Comma-separated staging IDs to add to"),
-        data: model | None = Body(None),
+        # In `Annotated` rather than as the default, which would drop `incoming`'s validator
+        data: Annotated[incoming(model | None), Body()] = None,
     ):
         """Add a struct to staging area(s).
 
@@ -58,11 +61,17 @@ def add_stage_routes(
         - Body with struct, no id: add to latest staging or create new
         - Body with struct, id=<ids>: add to specified staging(s)
         """
+        require(request, "stage", field, [data])
         try:
             staging_ids = _parse_staging_ids(id)
-            affected = request.app.gateway.channels.stage_add(field, struct=data, staging_ids=staging_ids)
+            owner = _owner(request, field)
+            # Registered for lookup only if staged; an id in use is a 409
+            with claim_lookup(data):
+                affected = request.app.gateway.channels.stage_add(
+                    field, struct=data, staging_ids=staging_ids, owner=owner, principal=_principal_id(request)
+                )
             # Return the affected stagings with their contents
-            result = request.app.gateway.channels.stage_lookup(field)
+            result = request.app.gateway.channels.stage_lookup(field, owner=owner)
             filtered = {sid: result.get(sid, []) for sid in affected}
             return _serialize_staging_result(filtered)
         except NoProviderException:
@@ -88,7 +97,8 @@ def add_stage_routes(
     def stage_remove(
         request: Request,
         id: str | None = Query(None, description="Comma-separated staging IDs to remove from"),
-        data: model | None = Body(None),
+        # Names a staged record by its id, so it is never registered for lookup
+        data: Annotated[incoming(model | None), Body()] = None,
     ):
         """Remove struct(s) from staging area(s).
 
@@ -101,9 +111,17 @@ def add_stage_routes(
         """
         try:
             staging_ids = _parse_staging_ids(id)
-            affected = request.app.gateway.channels.stage_remove(field, struct=data, staging_ids=staging_ids)
+            owner = _owner(request, field)
+            affected = request.app.gateway.channels.stage_remove(
+                field,
+                struct=data,
+                staging_ids=staging_ids,
+                owner=owner,
+                principal=_principal_id(request),
+                check=_removal_check(request, field),
+            )
             # Return affected staging IDs mapped to their remaining contents
-            result = request.app.gateway.channels.stage_lookup(field)
+            result = request.app.gateway.channels.stage_lookup(field, owner=owner)
             filtered = {sid: result.get(sid, []) for sid in affected}
             return _serialize_staging_result(filtered)
         except NoProviderException:
@@ -137,7 +155,13 @@ def add_stage_routes(
         """
         try:
             staging_ids = _parse_staging_ids(id)
-            released = request.app.gateway.channels.stage_release(field, staging_ids=staging_ids)
+            released = request.app.gateway.channels.stage_release(
+                field,
+                staging_ids=staging_ids,
+                owner=_owner(request, field),
+                principal=_principal_id(request),
+                check=_approval_check(request, field),
+            )
             return _serialize_staging_result(released)
         except NoProviderException:
             raise HTTPException(status_code=404, detail=f"Staging not enabled for channel: {field}")
@@ -158,6 +182,45 @@ def add_stage_routes(
             include_in_schema=False,
         )(stage_release)
 
+    # POST /stage/<channel>/reject — stage_reject
+    def stage_reject(
+        request: Request,
+        id: str | None = Query(None, description="Comma-separated staging IDs to reject"),
+    ):
+        """Drop staged structs without releasing them.
+
+        - No id: reject all stagings
+        - id=<ids>: reject specific staging(s)
+        """
+        try:
+            staging_ids = _parse_staging_ids(id)
+            rejected = request.app.gateway.channels.stage_reject(
+                field,
+                staging_ids=staging_ids,
+                owner=_owner(request, field),
+                principal=_principal_id(request),
+                check=_approval_check(request, field),
+            )
+            return _serialize_staging_result(rejected)
+        except NoProviderException:
+            raise HTTPException(status_code=404, detail=f"Staging not enabled for channel: {field}")
+        except (ValueError, KeyError) as e:
+            raise HTTPException(status_code=400, detail=str(e))
+
+    api_router.post(
+        f"/{field}/reject",
+        responses=get_default_responses(),
+        name=f"Stage Reject {field}",
+        description=f"Drop staged structs for channel `{field}` without releasing them.",
+    )(stage_reject)
+
+    if "_" in field:
+        api_router.post(
+            f"/{field.replace('_', '-')}/reject",
+            responses=get_default_responses(),
+            include_in_schema=False,
+        )(stage_reject)
+
     # GET /stage/<channel> — stage_list
     def stage_list(
         request: Request,
@@ -168,8 +231,9 @@ def add_stage_routes(
         - No id: list all staging IDs
         - id=<id>: check if specific staging exists
         """
+        require(request, "read", field)
         try:
-            return request.app.gateway.channels.stage_list(field, staging_id=id)
+            return request.app.gateway.channels.stage_list(field, staging_id=id, owner=_owner(request, field))
         except NoProviderException:
             raise HTTPException(status_code=404, detail=f"Staging not enabled for channel: {field}")
 
@@ -199,8 +263,9 @@ def add_stage_routes(
         - No id: list all staging contents
         - id=<id>: list contents of specific staging
         """
+        require(request, "read", field)
         try:
-            result = request.app.gateway.channels.stage_lookup(field, staging_id=id)
+            result = request.app.gateway.channels.stage_lookup(field, staging_id=id, owner=_owner(request, field))
             return _serialize_staging_result(result)
         except NoProviderException:
             raise HTTPException(status_code=404, detail=f"Staging not enabled for channel: {field}")
@@ -237,6 +302,46 @@ def add_stage_available_channels(
         if fields is not None:
             return sorted(name for name in all_staged if name in fields)
         return sorted(all_staged)
+
+
+def _owner(request: Request, field: str):
+    """The owner to scope this request's staging calls to (see `Stage(owner=...)`); `403` if the request lacks the identity needed."""
+    try:
+        return request.app.gateway.channels.stage_owner(field, getattr(request.state, "identity", None))
+    except PermissionError as e:
+        raise HTTPException(status_code=403, detail=str(e))
+
+
+def _principal_id(request: Request) -> str:
+    """The id of the request's principal, or empty without `MountPrincipalMiddleware`."""
+    principal = getattr(request.state, "principal", None)
+    return principal.id if principal is not None else ""
+
+
+def _approval_check(request: Request, field: str):
+    """A `check` for releasing or rejecting: the caller needs `approve` for each record, and also
+    `approve_own` for each record it staged. With nothing selected, `approve` is asked once."""
+    principal = _principal_id(request)
+
+    def check(records: list) -> None:
+        for item, submitter in records or [(None, "")]:
+            require(request, "approve", field, [item])
+            if principal and submitter == principal:
+                require(request, "approve_own", field, [item])
+
+    return check
+
+
+def _removal_check(request: Request, field: str):
+    """A `check` for removing: the caller needs `stage` for each record it staged, and `approve` for each
+    of the rest, since removing those rejects them. With nothing removed, `approve` is asked once."""
+    principal = _principal_id(request)
+
+    def check(records: list) -> None:
+        for item, submitter in records or [(None, "")]:
+            require(request, "stage" if principal and submitter == principal else "approve", field, [item])
+
+    return check
 
 
 def _parse_staging_ids(id_param: str | None) -> list[str] | None:

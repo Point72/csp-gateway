@@ -69,22 +69,27 @@ class _Channels:
         self._park()
         self.sent.append(value)
 
-    def stage_add(self, field: str, struct=None, staging_ids=None):
+    def stage_owner(self, field: str, identity=None):
+        return None
+
+    def stage_add(self, field: str, struct=None, staging_ids=None, owner=None, principal="", check=None):
         self._park()
         return ["one"]
 
     stage_remove = stage_add
 
-    def stage_list(self, field: str, staging_id=None):
+    def stage_list(self, field: str, staging_id=None, owner=None):
         self._park()
         return ["one"]
 
-    def stage_lookup(self, field: str, staging_id=None):
+    def stage_lookup(self, field: str, staging_id=None, owner=None):
         self._park()
         return {"one": [self.record_values]}
 
-    def stage_release(self, field: str, staging_ids=None):
+    def stage_release(self, field: str, staging_ids=None, owner=None, principal="", check=None):
         return self.stage_lookup(field)
+
+    stage_reject = stage_release
 
 
 def _app(add_routes, prefix: str, list_model: bool, basket: bool, materialize: bool = True) -> tuple[FastAPI, _Channels]:
@@ -250,14 +255,17 @@ def test_streamed_record_encoding_does_not_block_event_loop(add_routes, prefix, 
     assert "content-length" not in response.headers
 
 
-@pytest.mark.parametrize("method", ["POST", "DELETE", "PATCH", "GET", "PUT"])
+@pytest.mark.parametrize("method", ["POST", "DELETE", "PATCH", "GET", "PUT", "reject"])
 @pytest.mark.parametrize("alias", [False, True], ids=["canonical", "hyphenated"])
 def test_staging_route_does_not_block_event_loop(method, alias):
     app, channels = _app(add_last_routes, "/last", False, False)
     router = APIRouter()
     add_stage_routes(router, field="record_values", model=_Row)
     app.include_router(router, prefix="/stage")
-    response = _request_while_parked(app, channels, method, "/stage/" + ("record-values" if alias else "record_values"))
+    path = "/stage/" + ("record-values" if alias else "record_values")
+    if method == "reject":
+        method, path = "POST", f"{path}/reject"
+    response = _request_while_parked(app, channels, method, path)
     assert response.status_code == 200
     if method == "GET":
         assert response.json() == ["one"]

@@ -41,12 +41,13 @@ from typing import Any
 import csp
 from csp import ts
 from fastapi import Request
-from pydantic import Field, PrivateAttr
+from pydantic import BaseModel, Field, PrivateAttr
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 from starlette.responses import Response
 from starlette.websockets import WebSocket
 
 from csp_gateway.server import ChannelSelection, GatewayChannels, GatewayModule
+from csp_gateway.utils.struct.base import type_adapter_for
 
 from ..web import GatewayWebApp
 from .base import IdentityAwareMiddlewareMixin
@@ -218,26 +219,31 @@ class AuthFilterMiddleware(GatewayModule):
             return None
         return self._identity_cache[channel_name].get(identity_value)
 
+    @staticmethod
+    def _channel_path(path: str, route: str) -> str | None:
+        """Extract the channel path following `/{route}/` in a request path.
+
+        Routes are mounted under both `user_data` and `user-data`, so the channel
+        segment is normalized to underscores. Any basket key after it is kept as-is.
+        e.g., /api/v1/last/user-data/some-key -> user_data/some-key
+
+        Returns None if the path does not contain `/{route}/`.
+        """
+        marker = f"/{route}/"
+        if marker not in path:
+            return None
+        channel, sep, key = path.split(marker, 1)[1].rstrip("/").partition("/")
+        return channel.replace("-", "_") + sep + key
+
     def _handle_cached_last(self, request: Request, identity: dict[str, Any]) -> Response | None:
         """Handle /last requests for cached channels by serving from cache.
 
         Returns a Response if this is a cached channel request, None otherwise.
         """
-        path = request.url.path
-
-        # Check if this is a /last request
         # Pattern: /api/v1/last/{channel} or /api/v1/last/{channel}/{key}
-        if "/last/" not in path:
+        channel_path = self._channel_path(request.url.path, "last")
+        if channel_path is None:
             return None
-
-        # Extract channel name from path
-        # e.g., /api/v1/last/user_data -> user_data
-        # e.g., /api/v1/last/user_data/some_key -> user_data/some_key
-        parts = path.split("/last/", 1)
-        if len(parts) != 2:
-            return None
-
-        channel_path = parts[1].rstrip("/")
 
         # Check if this channel is in our cache
         if channel_path not in self._cached_channels:
@@ -263,9 +269,8 @@ class AuthFilterMiddleware(GatewayModule):
             )
 
         # Serialize the cached value
-        if hasattr(cached, "type_adapter"):
-            # It's a GatewayStruct
-            json_bytes = b"[" + cached.type_adapter().dump_json(cached) + b"]"
+        if isinstance(cached, BaseModel) or hasattr(cached, "type_adapter"):
+            json_bytes = b"[" + type_adapter_for(cached).dump_json(cached) + b"]"
             return Response(
                 content=json_bytes,
                 media_type="application/json",
@@ -282,18 +287,12 @@ class AuthFilterMiddleware(GatewayModule):
 
         Returns a 403 Response if validation fails, None otherwise.
         """
-        path = request.url.path
-
-        # Check if this is a /send request
-        if "/send/" not in path or request.method != "POST":
+        if request.method != "POST":
             return None
 
-        # Extract channel name from path
-        parts = path.split("/send/", 1)
-        if len(parts) != 2:
+        channel_path = self._channel_path(request.url.path, "send")
+        if channel_path is None:
             return None
-
-        channel_path = parts[1].rstrip("/")
 
         # Check if this channel has send validation enabled
         if channel_path not in self._send_validated_channels:
@@ -362,18 +361,9 @@ class AuthFilterMiddleware(GatewayModule):
 
         Returns a Response if this is a filtered next request, None otherwise.
         """
-        path = request.url.path
-
-        # Check if this is a /next request
-        if "/next/" not in path:
+        channel_path = self._channel_path(request.url.path, "next")
+        if channel_path is None:
             return None
-
-        # Extract channel name from path
-        parts = path.split("/next/", 1)
-        if len(parts) != 2:
-            return None
-
-        channel_path = parts[1].rstrip("/")
 
         # Check if this channel has next filtering enabled
         if channel_path not in self._next_filtered_channels:

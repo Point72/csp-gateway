@@ -7,8 +7,9 @@ from pydantic import BaseModel
 from csp_gateway.server import ChannelSelection
 from csp_gateway.utils import NoProviderException, Query, query_json
 
+from ..authorization import require
 from ..utils import get_default_responses
-from .shared import _validate_batch_size, get_fully_qualified_type_name, prepare_response
+from .shared import _validate_batch_size, get_fully_qualified_type_name, prepare_response, response_model_for
 
 __all__ = (
     "add_state_available_channels",
@@ -26,6 +27,7 @@ def add_state_routes(
     *,
     batch_size: int = 500,
     materialize: bool = True,
+    channel: str | None = None,
 ) -> None:
     """Mount REST routes for a single state ``field``.
 
@@ -61,6 +63,7 @@ def add_state_routes(
 
             States may be queried by certain conditions. See `/state/<field>` for query examples.
             """
+            require(request, "read", channel or field)
             try:
                 res = request.app.gateway.channels.query(field, key, query=query)
             except NoProviderException:
@@ -74,7 +77,7 @@ def add_state_routes(
         api_router.get(
             f"/{field}/{{key:path}}",
             responses=get_default_responses(),
-            response_model=list_model,  # type: ignore[valid-type]
+            response_model=response_model_for(list_model),  # type: ignore[valid-type]
             name=f"Get State {field} by key",
             description=keyby_prefix + cleandoc(get_state.__doc__ or ""),
             openapi_extra={"type_": fq_type_name} if fq_type_name else None,
@@ -84,7 +87,7 @@ def add_state_routes(
             api_router.get(
                 "/{}/{{key:path}}".format(field.replace("_", "-")),
                 responses=get_default_responses(),
-                response_model=list_model,  # type: ignore[valid-type]
+                response_model=response_model_for(list_model),  # type: ignore[valid-type]
                 include_in_schema=False,
             )(get_state)
 
@@ -116,6 +119,7 @@ def add_state_routes(
             /api/v1/state/example_with_state?query={"filters":[{"attr":"x","by":{"value":50,"where":"<"}},{"attr":"x","by":{"value":30,"where":">="}}]}
             ```
             """
+            require(request, "read", channel or field)
             try:
                 res = request.app.gateway.channels.query(field, query=query)
             except NoProviderException:
@@ -129,7 +133,7 @@ def add_state_routes(
         api_router.get(
             f"/{field}",
             responses=get_default_responses(),
-            response_model=list_model,  # type: ignore[valid-type]
+            response_model=response_model_for(list_model),  # type: ignore[valid-type]
             name=f"Get State {field}",
             description=keyby_prefix + cleandoc(get_state.__doc__ or ""),
             openapi_extra={"type_": fq_type_name} if fq_type_name else None,
@@ -139,7 +143,7 @@ def add_state_routes(
             api_router.get(
                 "/{}".format(field.replace("_", "-")),
                 responses=get_default_responses(),
-                response_model=list_model,  # type: ignore[valid-type]
+                response_model=response_model_for(list_model),  # type: ignore[valid-type]
                 include_in_schema=False,
             )(get_state)
 

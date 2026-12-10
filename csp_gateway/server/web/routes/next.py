@@ -7,8 +7,9 @@ from starlette.concurrency import run_in_threadpool
 from csp_gateway.server import ChannelSelection
 from csp_gateway.utils import NoProviderException, coerce_basket_key
 
+from ..authorization import require
 from ..utils import get_default_responses
-from .shared import _validate_batch_size, get_fully_qualified_type_name, get_next_tick, prepare_response
+from .shared import _validate_batch_size, get_fully_qualified_type_name, get_next_tick, prepare_response, response_model_for
 
 __all__ = (
     "add_next_available_channels",
@@ -46,6 +47,7 @@ def add_next_routes(
             # Throw 404 if not a supported channel
             if not hasattr(request.app.gateway.channels, field):
                 raise HTTPException(status_code=404, detail=f"Channel not found: {field}")
+            require(request, "read", field)
 
             if subroute_key is str:
                 actual_key = key
@@ -77,7 +79,7 @@ def add_next_routes(
         api_router.get(
             f"/{field}/{{key:path}}",
             responses=get_default_responses(),
-            response_model=list_model,
+            response_model=response_model_for(list_model),
             name=f"Get Next {field} by key",
             openapi_extra={"type_": fq_type_name} if fq_type_name else None,
         )(get_next)
@@ -85,7 +87,7 @@ def add_next_routes(
         api_router.get(
             "/{}/{{key:path}}".format(field.replace("_", "-")),
             responses=get_default_responses(),
-            response_model=list_model,
+            response_model=response_model_for(list_model),
             include_in_schema=False,
         )(get_next)
 
@@ -94,6 +96,7 @@ def add_next_routes(
             # Throw 404 if not a supported channel
             if not hasattr(request.app.gateway.channels, field):
                 raise HTTPException(status_code=404, detail=f"Channel not found: {field}")
+            require(request, "read", field)
 
             # Grab the request off the edge
             try:
@@ -118,7 +121,7 @@ def add_next_routes(
         api_router.get(
             f"/{field}",
             responses=get_default_responses(),
-            response_model=list_model,  # type: ignore[valid-type]
+            response_model=response_model_for(list_model),  # type: ignore[valid-type]
             name=f"Get Next {field}",
             openapi_extra={"type_": fq_type_name} if fq_type_name else None,
         )(get_next_basket)
@@ -126,7 +129,7 @@ def add_next_routes(
         api_router.get(
             "/{}".format(field.replace("_", "-")),
             responses=get_default_responses(),
-            response_model=list_model,  # type: ignore[valid-type]
+            response_model=response_model_for(list_model),  # type: ignore[valid-type]
             include_in_schema=False,
         )(get_next_basket)
 
@@ -144,6 +147,7 @@ def add_next_routes(
             # Throw 404 if not a supported channel
             if not hasattr(request.app.gateway.channels, field):
                 raise HTTPException(status_code=404, detail=f"Channel not found: {field}")
+            require(request, "read", field)
 
             # Grab the request off the edge
             try:
@@ -162,7 +166,7 @@ def add_next_routes(
         api_router.get(
             f"/{field}",
             responses=get_default_responses(),
-            response_model=list_model,
+            response_model=response_model_for(list_model),
             name=f"Get Next {field}",
             openapi_extra={"type_": fq_type_name} if fq_type_name else None,
         )(get_next)
@@ -170,7 +174,7 @@ def add_next_routes(
         api_router.get(
             "/{}".format(field.replace("_", "-")),
             responses=get_default_responses(),
-            response_model=list_model,
+            response_model=response_model_for(list_model),
             include_in_schema=False,
         )(get_next)
 

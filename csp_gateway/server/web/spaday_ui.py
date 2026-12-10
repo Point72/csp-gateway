@@ -17,6 +17,7 @@ import asyncio
 import json
 import logging
 import math
+import re
 from collections.abc import Iterable
 from dataclasses import dataclass, field as _dc_field
 from hashlib import sha256
@@ -81,6 +82,8 @@ from spaday_webawesome import (
     form,
 )
 
+from .static import Revalidated
+
 if TYPE_CHECKING:
     from csp_gateway.server.web import GatewayWebApp
 
@@ -108,6 +111,7 @@ _SHARED_LAYOUT_ID = "shared_layout_id"
 _SHARED_LAYOUT_PARAM = "layout"
 # Seeded from `?error=` so the auth middleware can say why it turned a request away.
 _AUTH_ERROR = "auth_error"
+_AUTH_NEXT = "auth_next"
 
 # The component packages every gateway page loads. Deployments extend this rather than replace it:
 # the shell is authored against WebAwesome, the Perspective panel is the primary data view, and the
@@ -237,6 +241,7 @@ class _Contribution:
     component: Any
     order: int = 0
     label: str | None = None
+    name: str | None = None
 
 
 class ModelHandle:
@@ -282,6 +287,7 @@ class GatewayUI:
         self._regions: dict[Region, list[_Contribution]] = {}
         self._tabs: list[tuple[int, str, str, Any, bool]] = []
         self._tab_actions: dict[str, Any] = {}
+        self._settings_open_actions: list[Any] = []
         self._tab_dimensions: dict[str, dict[str, str]] = {}
         self._tab_placements: dict[str, dict[str, Any]] = {}
         self._store_seeds: dict[str, Any] = {"main_tab": ""}
@@ -317,6 +323,10 @@ class GatewayUI:
         """
         if namespace in self._models:
             raise ValueError(f"UI model namespace already declared: {namespace}")
+        # The page's wires pick their model by type name, so two namespaces cannot share one.
+        taken = next((other for other, declared in self._models.items() if declared.__name__ == model.__name__), None)
+        if taken is not None:
+            raise ValueError(f"UI model type {model.__name__} is already declared for namespace {taken}")
         self._models[namespace] = model
         return ModelHandle(self, namespace, model)
 
@@ -328,7 +338,7 @@ class GatewayUI:
     def web_app(self) -> GatewayWebApp:
         return self._web_app
 
-    def add(self, region: Region, component: Any, *, order: int = 0, label: str | None = None) -> None:
+    def add(self, region: Region, component: Any, *, order: int = 0, label: str | None = None, name: str | None = None) -> None:
         """Inject a spaday `component` into a named shell `region`.
 
         This is the single contribution API. Multiple contributions to the same region render
@@ -348,8 +358,28 @@ class GatewayUI:
         `label` names the contribution for regions that present their panels as tabs (the bottom
         drawer). It is ignored elsewhere, and the drawer only tabs when every panel in it is
         labelled -- otherwise an unlabelled panel would get a blank tab.
+
+        In `Region.MAIN`, a contribution with a `name` is a panel of its own in the main layout,
+        open from the start and titled `label` (default: `name`). `tab_button` selects it by
+        `name`. Main contributions without a `name` share the workspace panel. The layout opens
+        on its first panel: the workspace if there is one, otherwise the first named panel by
+        `order`.
         """
-        self._regions.setdefault(Region(region), []).append(_Contribution(component=component, order=order, label=label))
+        region = Region(region)
+        if name is not None:
+            if region != Region.MAIN:
+                raise ValueError("name is only for contributions to the main region")
+            self._check_panel_name(name)
+        self._regions.setdefault(region, []).append(_Contribution(component=component, order=order, label=label, name=name))
+
+    def _check_panel_name(self, name: Any) -> None:
+        # The name is also a CSS custom property name
+        if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", name):
+            raise ValueError(f"panel name must be letters, digits, '_' or '-': {name!r}")
+        taken = {_WORKSPACE_TAB, _SEND_TAB, *(tab for _, tab, _, _, _ in self._tabs)}
+        taken.update(c.name for c in self._regions.get(Region.MAIN, []) if c.name)
+        if name in taken:
+            raise ValueError(f"main panel or tab already registered: {name}")
 
     def add_tab(
         self,
@@ -387,8 +417,7 @@ class GatewayUI:
         width ``stack_below`` (pixels), it goes below the anchor. Existing placement
         is preserved, and ``on_open`` runs after placement and selection.
         """
-        if any(existing == name for _, existing, _, _, _ in self._tabs):
-            raise ValueError(f"main tab already registered: {name}")
+        self._check_panel_name(name)
         if beside is not None and (not isinstance(beside, str) or not beside.strip() or beside == name):
             raise ValueError("beside must name another tab or workspace")
         if side not in {"left", "right", "top", "bottom"}:
@@ -432,6 +461,10 @@ class GatewayUI:
         button = WaButton(appearance=appearance, title=label).prop("data-tab", tab).on("click", Sequence(*actions))
         button = button.child(WaIcon(name=icon)) if icon else button.text(label).style(width="100%")
         return button
+
+    def on_settings_open(self, action: Any) -> None:
+        """Run `action` each time the settings drawer (`Region.DRAWER_RIGHT`) opens, e.g. to refresh what it shows."""
+        self._settings_open_actions.append(action)
 
     def seed_store(self, **fields: Any) -> None:
         """Seed initial values into the page's reactive signal store (merged across callers)."""
@@ -530,6 +563,14 @@ class GatewayUI:
         items.sort(key=lambda t: t[0])
         labeled = [(label, component() if callable(component) else component) for _, label, component in items]
         return [(label, component) for label, component in labeled if component is not None]
+
+    @staticmethod
+    def _resolve_one(component: Any) -> Any:
+        return component() if callable(component) else component
+
+    @classmethod
+    def _resolve(cls, components: Iterable[Any]) -> list[Any]:
+        return [cls._resolve_one(component) for component in components]
 
     def perspective_panel(
         self,
@@ -774,16 +815,22 @@ class GatewayUI:
         action = CallEndpoint("POST", self.url(url), result=_ACTION_RESULT)
         return WaButton(variant=variant).text(label).on("click", action).style(width="100%")
 
-    def confirm_button(self, label: str, url: str, *, variant: str = "danger") -> Any:
+    def confirm_button(self, label: str, url: str, *, variant: str = "danger", disabled: Any = None, then: Any = None) -> Any:
         """A full-width button that POSTs to `url` behind a modal confirm dialog.
 
         Returns a single component (a ``display:contents`` wrapper holding the button and its
-        dialog, which renders in the top layer), so it can be added to one region.
+        dialog, which renders in the top layer), so it can be added to one region. ``disabled`` is an
+        expression computing the button's disabled state, and ``then`` an action run after the POST.
         """
         # Digest rather than hash(): string hashing is salted per process, so the rendered id -- and
         # with it the whole page -- would change on every restart.
         dialog_id = f"gateway-confirm-{sha256(f'{label}:{url}'.encode()).hexdigest()[:8]}"
         button = WaButton(variant=variant).text(label).on("click", Toggle(by_id(dialog_id), "open")).style(width="100%")
+        if disabled is not None:
+            button = button.compute("disabled", disabled)
+        confirm = [CallEndpoint("POST", self.url(url), result=_ACTION_RESULT), Toggle(by_id(dialog_id), "open")]
+        if then is not None:
+            confirm.append(then)
         dialog = (
             WaDialog(label=f"Confirm {label}")
             .prop("id", dialog_id)
@@ -797,10 +844,7 @@ class GatewayUI:
                     .text(label)
                     .on(
                         "click",
-                        Sequence(
-                            CallEndpoint("POST", self.url(url), result=_ACTION_RESULT),
-                            Toggle(by_id(dialog_id), "open"),
-                        ),
+                        Sequence(*confirm),
                     )
                 )
             )
@@ -953,14 +997,23 @@ class GatewayUI:
 
         return Column(selector, *channel_forms, status, gap="0.9rem").style(max_width="460px", margin="0 auto", padding="0.25rem")
 
-    def _main_content(self, workspace: Any, bottom_items: list, bottom_panels: list, bottom_tabbed: bool, bottom_label: str) -> Any:
-        """The main region: the workspace, plus any on-demand tabs opened beside it.
+    def _main_content(
+        self,
+        workspace: Any,
+        bottom_items: list,
+        bottom_panels: list,
+        bottom_tabbed: bool,
+        bottom_label: str,
+        panels: list[tuple[str, str, Any]] = (),
+    ) -> Any:
+        """The main region: the workspace and named panels, plus any on-demand tabs opened beside them.
 
-        Registered tabs (`add_tab`) and the send panel behind "+" share a regular-layout whose
-        layout starts as just the workspace. Opening a tab inserts its frame; the chrome only
-        exists while more than one tab is open, which `regular-layout-update` tracks in
-        `main_tabbed` to drive the solo-mode class. With nothing registered the main region is
-        exactly the plain workspace it was before tabs existed.
+        ``workspace`` is None when only named panels fill the main region. ``panels`` are
+        ``(name, label, component)`` for named main contributions, open from the start beside
+        the workspace. Registered tabs (`add_tab`) and the send panel behind "+" share the same
+        regular-layout and open on demand. The chrome only exists while more than one tab is
+        open, which `regular-layout-update` tracks in `main_tabbed` to drive the solo-mode
+        class. With only a workspace the main region is exactly the plain workspace.
         """
         tab_entries: list[tuple[str, str, Any, bool]] = [
             (name, label, component, closeable) for _, name, label, component, closeable in sorted(self._tabs, key=lambda t: t[0])
@@ -974,17 +1027,25 @@ class GatewayUI:
             else:
                 send_body = Column(*bottom_items, gap="1rem")
             tab_entries.append((_SEND_TAB, bottom_label, send_body.style(max_width="640px", margin="0 auto"), True))
-        if not tab_entries:
+        if not tab_entries and not panels:
             return workspace
 
-        names = {_WORKSPACE_TAB, *(name for name, _, _, _ in tab_entries)}
+        # Nothing reopens a closed workspace or main panel, so their close controls are hidden.
+        frames, titles, initial = [], [], []
+        if workspace is not None:
+            frames.append(RegularLayoutFrame(workspace, name=_WORKSPACE_TAB).prop("data-no-close", "true"))
+            titles.append(f'--regular-layout-{_WORKSPACE_TAB}--title: "Workspace"')
+            initial.append(_WORKSPACE_TAB)
+        for name, label, component in panels:
+            frames.append(RegularLayoutFrame(component, name=name, style="box-sizing: border-box").prop("data-no-close", "true"))
+            titles.append(f"--regular-layout-{name}--title: {json.dumps(label)}")
+            initial.append(name)
+
+        names = {*initial, *(name for name, _, _, _ in tab_entries)}
         for name, placement in self._tab_placements.items():
             if placement["beside"] not in names:
                 raise ValueError(f"tab {name!r} has unknown placement anchor {placement['beside']!r}")
 
-        # Nothing reopens a closed workspace, so its close control is hidden.
-        frames = [RegularLayoutFrame(workspace, name=_WORKSPACE_TAB).prop("data-no-close", "true")]
-        titles = [f'--regular-layout-{_WORKSPACE_TAB}--title: "Workspace"']
         for name, label, component, closeable in tab_entries:
             resolved = component() if callable(component) else component
             frame = RegularLayoutFrame(resolved, name=name, style="box-sizing: border-box", **self._tab_dimensions.get(name, {}))
@@ -995,8 +1056,9 @@ class GatewayUI:
         open_count = cond(event_value("children"), 2, event_value("tabs.length"))
         self._store_seeds.setdefault("main_tabbed", False)
         return (
-            RegularLayout(*frames, layout={"type": "tab-layout", "tabs": [_WORKSPACE_TAB]})
+            RegularLayout(*frames, layout={"type": "tab-layout", "tabs": initial, "selected": 0})
             .prop("id", _MAIN_LAYOUT_ID)
+            .prop("data-home-tab", initial[0])
             .prop("data-tab-placements", json.dumps(self._tab_placements))
             .compute("data-active-tab", field("main_tab"))
             # Tabs open, select, and close, but drag-rearranging is disabled: the nested
@@ -1052,7 +1114,9 @@ class GatewayUI:
         bottom_label = "Channel data" if bottom_tabbed else "Send data to a channel"
         gutter_left = self._region(Region.GUTTER_LEFT)
         gutter_right = self._region(Region.GUTTER_RIGHT)
-        main_items = self._region(Region.MAIN)
+        main_contributions = sorted(self._regions.get(Region.MAIN, []), key=lambda c: c.order)
+        main_items = [c for c in self._resolve(c.component for c in main_contributions if not c.name) if c is not None]
+        panels = [(c.name, c.label or c.name, self._resolve_one(c.component)) for c in main_contributions if c.name]
         overlay_items = self._region(Region.OVERLAY)
 
         # Header-right built-ins: theme toggle, plus the drawer toggles when their drawers have content.
@@ -1078,13 +1142,13 @@ class GatewayUI:
 
         # Main content: the panel(s), full-bleed (the MAIN container is styled padding:0 below).
         if not main_items:
-            workspace: Any = element("div").style(padding="2rem").child(element("p").text("No UI panels are configured."))
+            workspace: Any = None if panels else element("div").style(padding="2rem").child(element("p").text("No UI panels are configured."))
         elif len(main_items) == 1:
             workspace = main_items[0]
         else:
             workspace = Column(*main_items, gap="1rem").style(height="100%")
 
-        main_content = self._main_content(workspace, bottom_drawer_items, bottom_drawer_panels, bottom_tabbed, bottom_label)
+        main_content = self._main_content(workspace, bottom_drawer_items, bottom_drawer_panels, bottom_tabbed, bottom_label, panels=panels)
 
         footer_logo_el = element("img", src=self.url(footer_logo), alt=title).style(height="1.2rem") if footer_logo else None
         footer_left = self._region(Region.FOOTER_LEFT, (-10, footer_logo_el))
@@ -1113,12 +1177,11 @@ class GatewayUI:
         shell.add(Region.FOOTER_RIGHT, *footer_right)
 
         if right_drawer_items:
-            shell.add(
-                Region.DRAWER_RIGHT,
-                WaDrawer(label="Settings", placement="end", light_dismiss=True)
-                .prop("id", right_drawer_id)
-                .child(Column(*right_drawer_items, gap="0.6rem")),
-            )
+            drawer = WaDrawer(label="Settings", placement="end", light_dismiss=True).prop("id", right_drawer_id)
+            if self._settings_open_actions:
+                # `wa-show` bubbles up from dialogs inside the drawer too, so only react to the drawer's own
+                drawer = drawer.on("wa-show", If(eq(event_prop("target.id"), right_drawer_id), Sequence(*self._settings_open_actions)))
+            shell.add(Region.DRAWER_RIGHT, drawer.child(Column(*right_drawer_items, gap="0.6rem")))
         if overlay_items:
             shell.add(Region.OVERLAY, *overlay_items)
 
@@ -1154,7 +1217,11 @@ class GatewayUI:
         """
         auth_filter = self._auth_filter
         if auth_filter is None:
-            return _ANONYMOUS_TENANT, None
+            # `MountPrincipalMiddleware` records the identity while authenticating the connection
+            identity = getattr(getattr(websocket, "state", None), "identity", None)
+            if not identity:
+                return _ANONYMOUS_TENANT, None
+            return json.dumps(identity, sort_keys=True, default=str), identity
         try:
             identity = await auth_filter.get_identity_from_websocket(websocket)
         except Exception:
@@ -1245,6 +1312,8 @@ class GatewayUI:
         fields: Iterable[dict[str, str]] = (),
         method: str = "get",
         submit: str = "Login",
+        links: Iterable[tuple[str, str]] = (),
+        keep_next: bool = False,
     ) -> str:
         """The markup for a public auth page -- a login or logout form.
 
@@ -1263,7 +1332,11 @@ class GatewayUI:
 
         The middlewares describe their form rather than building it, so they stay free of any
         spaday import: `fields` entries are `WaInput` props (``name``, and optionally ``type``,
-        ``placeholder``, ``label``, ``autocomplete``).
+        ``placeholder``, ``label``, ``autocomplete``). `links` are (label, URL) pairs shown as buttons
+        below the form, such as a single sign-on page.
+
+        With `keep_next`, the form and each link pass on the page's ``?next=`` value, the page to
+        return to after signing in. The links are then small GET forms so the browser encodes it.
         """
         root = getattr(self._settings, "ROOT_PATH", "") or ""
         inputs: list[Any] = []
@@ -1273,6 +1346,17 @@ class GatewayUI:
                 if spec.get(prop):
                     entry = entry.prop(prop, spec[prop])
             inputs.append(entry)
+
+        def next_input() -> Any:
+            return element("input").attr("type", "hidden").attr("name", "next").bind("value", _AUTH_NEXT)
+
+        if keep_next:
+            inputs.append(next_input())
+            link_items = [
+                element("form", next_input(), WaButton(label).prop("type", "submit"), method="get", action=f"{root}{href}") for label, href in links
+            ]
+        else:
+            link_items = [WaButton(label).prop("href", f"{root}{href}") for label, href in links]
 
         card = (
             Column(
@@ -1290,6 +1374,7 @@ class GatewayUI:
                     # Carries ROOT_PATH like every other link the UI emits, for a gateway behind a proxy.
                     action=f"{root}{action}",
                 ),
+                *link_items,
                 gap="0.75rem",
             )
             .classes("gateway-auth")
@@ -1303,9 +1388,9 @@ class GatewayUI:
             base=root,
             packages=("webawesome",),
             layout="installed",
-            store={"dark": Js('matchMedia("(prefers-color-scheme: dark)").matches'), _AUTH_ERROR: ""},
+            store={"dark": Js('matchMedia("(prefers-color-scheme: dark)").matches'), _AUTH_ERROR: "", _AUTH_NEXT: ""},
             persist={"dark": "csp-gateway:dark"},
-            url={_AUTH_ERROR: "error"},
+            url={_AUTH_ERROR: "error", _AUTH_NEXT: "next"},
             head=AUTH_PAGE_CSS,
             title=title,
         )
@@ -1451,7 +1536,8 @@ class GatewayUI:
         wire: Any = None
         routes: list = []
         if self._models:
-            wire = [Wire("/ws", namespace=namespace) for namespace in self._models]
+            # Every wire receives every model the tenant hosts, so each selects its own by type name.
+            wire = [Wire("/ws", namespace=namespace, model=model.__name__) for namespace, model in self._models.items()]
             routes = [WebSocketRoute("/ws", self._ws_endpoint())]
         # Built rather than mounted, so each route can be registered where it belongs: spaday's own
         # routes carry no FastAPI dependencies, and the page and tree have to. The ROOT_PATH prefix
@@ -1504,7 +1590,7 @@ class GatewayUI:
             if root and path.startswith(root):
                 path = path[len(root) :] or "/"
             if isinstance(route, Mount):
-                self._web_app.app.routes.append(Mount(path, app=route.app))
+                self._web_app.app.routes.append(Mount(path, app=Revalidated(route.app)))
                 continue
             if isinstance(route, WebSocketRoute):
                 # The wire carries gateway state, so it sits behind the same dependencies as the page

@@ -647,11 +647,13 @@ class BaseGatewayClient(BaseModel):
                 return wrapper.as_struct()
             else:
                 return wrapper
-        elif resp.status_code == 404:
-            raise ServerRouteNotFoundException(resp_json.get("detail"))
+        # Errors carry a `detail`, except a heartbeat while the graph is not running, which keeps its usual list body
+        detail = resp_json.get("detail") if isinstance(resp_json, dict) else resp_json
+        if resp.status_code == 404:
+            raise ServerRouteNotFoundException(detail)
         elif resp.status_code == 422:
-            raise ServerUnprocessableException(resp_json.get("detail"))
-        raise ServerUnknownException(f"{resp.status_code}: {resp_json.get('detail')}")
+            raise ServerUnprocessableException(detail)
+        raise ServerUnknownException(f"{resp.status_code}: {detail}")
 
     def _get(
         self,
@@ -990,6 +992,9 @@ class BaseGatewayClient(BaseModel):
     def stage_release(self, field: str, staging_ids: list[str] | None = None, timeout: float = _DEFAULT_TIMEOUT) -> ResponseType: ...
 
     @abstractmethod
+    def stage_reject(self, field: str, staging_ids: list[str] | None = None, timeout: float = _DEFAULT_TIMEOUT) -> ResponseType: ...
+
+    @abstractmethod
     def stage_list(self, field: str, staging_id: str | None = None, timeout: float = _DEFAULT_TIMEOUT) -> ResponseType: ...
 
     @abstractmethod
@@ -1019,7 +1024,7 @@ class SyncGatewayClientMixin:
         if return_type_override is not None:
             old_return_type = self.config.return_type
             self.config.return_type = return_type_override
-        if field in ("shutdown",):
+        if field in ("shutdown", "start", "stop"):
             res = self._post("{}/{}".format("controls", field), data=data, timeout=timeout)
         else:
             res = self._get("{}/{}".format("controls", field), timeout=timeout)
@@ -1097,7 +1102,7 @@ class SyncGatewayClientMixin:
 
         Args:
             field: Channel name with staging enabled.
-            method: One of "add", "remove", "release", "list", "lookup".
+            method: One of "add", "remove", "release", "reject", "list", "lookup".
             data: Struct data (as dict) for add/remove operations.
             staging_ids: Optional list of staging IDs to target.
             timeout: Request timeout.
@@ -1110,6 +1115,8 @@ class SyncGatewayClientMixin:
             return self._delete(route, params=params, data=data, timeout=timeout)
         elif method == "release":
             return self._patch(route, params=params, timeout=timeout)
+        elif method == "reject":
+            return self._post(f"{route}/reject", params=params, timeout=timeout)
         elif method == "list":
             if staging_ids and len(staging_ids) == 1:
                 params = {"id": staging_ids[0]}
@@ -1179,6 +1186,15 @@ class SyncGatewayClientMixin:
             staging_ids: Which stagings to release. None = all.
         """
         return self.stage(field, method="release", staging_ids=staging_ids, timeout=timeout)
+
+    def stage_reject(self, field: str, staging_ids: list[str] | None = None, timeout: float = _DEFAULT_TIMEOUT) -> ResponseType:
+        """Drop staged structs without releasing them.
+
+        Args:
+            field: Channel name.
+            staging_ids: Which stagings to reject. None = all.
+        """
+        return self.stage(field, method="reject", staging_ids=staging_ids, timeout=timeout)
 
     def stage_list(self, field: str, staging_id: str | None = None, timeout: float = _DEFAULT_TIMEOUT) -> ResponseType:
         """List active staging areas with their contents.
@@ -1355,7 +1371,7 @@ class SyncGatewayClient(SyncGatewayClientMixin, BaseGatewayClient):
         - lookup
         - next
         - send
-        - stage (stage_add, stage_new, stage_remove, stage_clear, stage_release, stage_list, stage_lookup)
+        - stage (stage_add, stage_new, stage_remove, stage_clear, stage_release, stage_reject, stage_list, stage_lookup)
         - state
 
     These methods will depend on the configuration of the corresponding GatewayServer.
@@ -1372,7 +1388,7 @@ class SyncGatewayClient(SyncGatewayClientMixin, BaseGatewayClient):
 class AsyncGatewayClientMixin:
     @_raiseIfNotMounted
     async def controls(self, field: str = "", data: Any = None, timeout: float = _DEFAULT_TIMEOUT) -> ResponseType:
-        if field in ("shutdown",):
+        if field in ("shutdown", "start", "stop"):
             return await self._postasync("{}/{}".format("controls", field), data=data, timeout=timeout)
         return await self._getasync("{}/{}".format("controls", field), timeout=timeout)
 
@@ -1415,6 +1431,8 @@ class AsyncGatewayClientMixin:
             return await self._deleteasync(route, params=params, data=data, timeout=timeout)
         elif method == "release":
             return await self._patchasync(route, params=params, timeout=timeout)
+        elif method == "reject":
+            return await self._postasync(f"{route}/reject", params=params, timeout=timeout)
         elif method == "list":
             if staging_ids and len(staging_ids) == 1:
                 params = {"id": staging_ids[0]}
@@ -1447,6 +1465,10 @@ class AsyncGatewayClientMixin:
     async def stage_release(self, field: str, staging_ids: list[str] | None = None, timeout: float = _DEFAULT_TIMEOUT) -> ResponseType:
         """Release staged structs into the channel."""
         return await self.stage(field, method="release", staging_ids=staging_ids, timeout=timeout)
+
+    async def stage_reject(self, field: str, staging_ids: list[str] | None = None, timeout: float = _DEFAULT_TIMEOUT) -> ResponseType:
+        """Drop staged structs without releasing them."""
+        return await self.stage(field, method="reject", staging_ids=staging_ids, timeout=timeout)
 
     async def stage_list(self, field: str, staging_id: str | None = None, timeout: float = _DEFAULT_TIMEOUT) -> ResponseType:
         """List active staging areas with their contents."""
@@ -1541,7 +1563,7 @@ class AsyncGatewayClient(AsyncGatewayClientMixin, BaseGatewayClient):
         - lookup
         - next
         - send
-        - stage (stage_add, stage_new, stage_remove, stage_clear, stage_release, stage_list, stage_lookup)
+        - stage (stage_add, stage_new, stage_remove, stage_clear, stage_release, stage_reject, stage_list, stage_lookup)
         - state
 
     These methods will depend on the configuration of the corresponding GatewayServer.
