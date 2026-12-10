@@ -503,6 +503,11 @@ A request authenticates with, in order of precedence:
 `api_key_timeout` and ends early if its key is revoked, expires, or its principal is removed. Keys
 sent in the query string or a header do not create sessions. `GET /auth/logout` ends the session.
 
+A browser that opens a page without a session is sent to `/login`, with the page it asked for in
+`next`. Signing in, with a key or through single sign-on, returns it to that page. `next` must be a
+path on the same site, starting with a single `/`; anything else returns to `/`. API requests without
+a session get a JSON `403` instead.
+
 ### Single Sign-On
 
 Set `oidc` to let people sign in with the deployment's OIDC provider:
@@ -548,6 +553,9 @@ created again the next time its user signs in.
 
 A session started through single sign-on lasts `api_key_timeout`, and ends early when its subject is
 no longer linked to a principal.
+
+Set `login_redirect: oidc` to send browsers without a session straight to the provider instead of
+the login page. `/login` still works for people who sign in with an API key and open it directly.
 
 When `groups_claim` is set, the groups in that claim are added to the principal's `groups` for the
 session. They are not written to the store.

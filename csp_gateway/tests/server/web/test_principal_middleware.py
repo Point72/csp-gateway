@@ -169,3 +169,53 @@ class TestPrincipalMiddleware:
         # Entering the block means the connection was accepted
         with client.websocket_connect("/api/v1/stream?token=alice-token"):
             pass
+
+
+@pytest.fixture
+def ui_client(free_port):
+    gateway = Gateway(
+        modules=[OrdersModule(), MountRestRoutes(force_mount_all=True), _middleware()],
+        channels=OwnedChannels(),
+        settings=GatewaySettings(PORT=free_port, UI_PROVIDER="spaday"),
+    )
+    gateway.start(rest=True, ui=True, _in_test=True)
+    try:
+        yield TestClient(gateway.web_app.get_fastapi())
+    finally:
+        gateway.stop()
+
+
+def test_browser_redirect_carries_next(ui_client):
+    response = ui_client.get("/?view=orders", follow_redirects=False)
+    assert response.status_code == 307
+    location = response.headers["location"]
+    assert location.startswith("/login?")
+    assert "next=%2F%3Fview%3Dorders" in location
+
+
+def test_browser_redirect_drops_token_from_next(ui_client):
+    response = ui_client.get("/?view=x&token=wrong", follow_redirects=False)
+    assert "next=%2F%3Fview%3Dx" in response.headers["location"]
+    assert "wrong" not in response.headers["location"]
+
+
+def test_login_page_form_carries_next(ui_client):
+    page = ui_client.get("/login?next=/%3Fview%3Dx").text
+    assert '"next"' in page
+
+
+def test_token_login_returns_to_next(client):
+    response = client.get("/api/v1/auth/login?token=alice-token&next=/%3Fview%3Dx", follow_redirects=False)
+    assert response.headers["location"] == "/?view=x"
+
+
+@pytest.mark.parametrize("target", ["https://evil.example", "//evil.example", "/\\evil.example", "evil"])
+def test_unsafe_next_falls_back_to_root(client, target):
+    response = client.get("/api/v1/auth/login", params={"token": "alice-token", "next": target}, follow_redirects=False)
+    assert response.headers["location"] == "/"
+
+
+def test_api_request_still_json_403(ui_client):
+    response = ui_client.get("/api/v1/auth/whoami", follow_redirects=False)
+    assert response.status_code == 403
+    assert response.json()["status_code"] == 403
