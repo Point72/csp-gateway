@@ -1133,3 +1133,24 @@ class TestStagingListChannels:
             assert sorted(ticks) == [["AAPL", "GOOG"], ["MSFT"]]
         finally:
             gateway.stop()
+
+
+def test_area_per_item_gives_each_record_its_own_area():
+    stage = _StageManager()
+    stage.area_per_item = True
+    first = stage.stage_add(OrderStruct(symbol="AAPL"))
+    second = stage.stage_add(OrderStruct(symbol="MSFT"))
+    assert first != second
+    lookup = stage.stage_lookup()
+    assert [item.symbol for item in lookup[first[0]]] == ["AAPL"]
+    assert [item.symbol for item in lookup[second[0]]] == ["MSFT"]
+
+
+@pytest.mark.parametrize("ids", [["existing"], []])
+def test_area_per_item_refuses_adding_to_an_area(ids):
+    stage = _StageManager()
+    stage.area_per_item = True
+    existing = stage.stage_add(OrderStruct(symbol="AAPL"))
+    staging_ids = existing if ids else []
+    with pytest.raises(ValueError, match="its own area"):
+        stage.stage_add(OrderStruct(symbol="MSFT"), staging_ids)
