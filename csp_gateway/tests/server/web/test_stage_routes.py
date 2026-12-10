@@ -306,3 +306,33 @@ def test_reject_without_ids_rejects_every_staging_on_the_hyphenated_route(plain_
     assert response.status_code == 200
     assert sorted(len(records) for records in response.json().values()) == [0, 1]
     assert plain_stage_client.get("/api/v1/stage/gateway_orders").json() == []
+
+
+class AreaPerItemModule(GatewayModule):
+    def connect(self, channels: StageChannels) -> None:
+        channels.set_channel(StageChannels.orders, csp.null_ts(StageOrder))
+        channels.set_stage(StageChannels.orders, area_per_item=True)
+
+    def shutdown(self) -> None:
+        pass
+
+
+def test_stage_post_with_id_is_400_when_area_per_item(free_port):
+    gateway = StageGateway(
+        modules=[AreaPerItemModule(), MountRestRoutes(force_mount_all=True)],
+        channels=StageChannels(),
+        settings=GatewaySettings(PORT=free_port),
+    )
+    gateway.start(rest=True, _in_test=True)
+    client = TestClient(gateway.web_app.get_fastapi())
+    try:
+        first = client.post("/api/v1/stage/orders", json={"symbol": "AAPL"})
+        second = client.post("/api/v1/stage/orders", json={"symbol": "MSFT"})
+        assert first.status_code == second.status_code == 200
+        assert first.json().keys() != second.json().keys()
+        sid = next(iter(first.json()))
+        response = client.post(f"/api/v1/stage/orders?id={sid}", json={"symbol": "IBM"})
+        assert response.status_code == 400
+        assert "its own area" in response.json()["detail"]
+    finally:
+        gateway.stop()

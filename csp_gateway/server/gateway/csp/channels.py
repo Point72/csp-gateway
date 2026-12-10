@@ -590,7 +590,7 @@ class Channels(BaseModel, metaclass=ChannelsMetaclass):
             stage, push_adapter, event_adapter = build_staging_node(element_type, field_name, batched=batched)
             options = self.__class__._declared_stage_options.get(field_name)
             if options is not None:
-                stage.owner_key, stage.admin = options.owner, options.admin
+                stage.owner_key, stage.admin, stage.area_per_item = options.owner, options.admin, options.area_per_item
             self._stages[field_name] = stage
             self._stage_triggers[field_name] = push_adapter
             self._stage_events[field_name] = event_adapter
@@ -1243,13 +1243,13 @@ class Channels(BaseModel, metaclass=ChannelsMetaclass):
     # Staging API
     # ------------------------------------------------------------------
 
-    def set_stage(self, field: str, owner: str | None = None, admin: dict[str, Any] | None = None) -> None:
+    def set_stage(self, field: str, owner: str | None = None, admin: dict[str, Any] | None = None, area_per_item: bool = False) -> None:
         """Enable staging mode for a channel.
 
         Once staging is enabled, the channel gains stage_add/stage_remove/
         stage_release/stage_list/stage_lookup methods. On a ``ts[List[T]]`` channel each
         released staging ticks once with its items as the list; otherwise each released
-        item ticks on its own. ``owner`` and ``admin`` work as they do on ``Stage``.
+        item ticks on its own. ``owner``, ``admin``, and ``area_per_item`` work as they do on ``Stage``.
 
         Must be called during module connect (before finalization).
         """
@@ -1277,7 +1277,7 @@ class Channels(BaseModel, metaclass=ChannelsMetaclass):
             self._stage_batched.add(field)
 
         stage, push_adapter, event_adapter = build_staging_node(element_type, field, batched=batched)
-        stage.owner_key, stage.admin = owner, admin or {}
+        stage.owner_key, stage.admin, stage.area_per_item = owner, admin or {}, area_per_item
         self._stages[field] = stage
         self._stage_triggers[field] = push_adapter
         self._stage_events[field] = event_adapter

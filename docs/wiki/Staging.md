@@ -51,6 +51,13 @@ with `403`.
 ticks from the graph, pass no owner and see every staging area. To act for a user from Python, pass
 `owner=channels.stage_owner("orders", identity)` to the staging methods.
 
+### One area per record
+
+With `Stage(area_per_item=True)` (or `channels.set_stage("orders", area_per_item=True)`), each record
+added without staging ids goes into a new area of its own, so it can be released or rejected on its own,
+for example when each staged message needs its own approval. Adding a record to an existing area, by id
+or with `[]`, raises `ValueError`, which the REST API returns as `400`.
+
 ## Operations
 
 `struct` and `staging_ids` combine to select what is affected. The distinction between `None` (unset)
