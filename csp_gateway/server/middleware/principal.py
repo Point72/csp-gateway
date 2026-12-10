@@ -1,15 +1,18 @@
 """Authenticate requests as principals from a `PrincipalStore`."""
 
 import logging
+from base64 import urlsafe_b64decode, urlsafe_b64encode
+from binascii import Error as Base64Error
 from datetime import datetime, timedelta
 from secrets import compare_digest, token_urlsafe
 from socket import gethostname
-from typing import Any, NamedTuple
+from typing import Any, Literal, NamedTuple
+from urllib.parse import urlencode
 
 from fastapi import APIRouter, HTTPException, Request, Security
 from fastapi.exceptions import WebSocketException
 from fastapi.responses import RedirectResponse
-from pydantic import Field, PrivateAttr
+from pydantic import Field, PrivateAttr, model_validator
 from starlette.requests import HTTPConnection
 from starlette.status import HTTP_403_FORBIDDEN, HTTP_503_SERVICE_UNAVAILABLE, WS_1008_POLICY_VIOLATION
 from starlette.websockets import WebSocket
@@ -17,7 +20,7 @@ from starlette.websockets import WebSocket
 from ..settings import GatewaySettings
 from ..web import GatewayWebApp
 from ..web.authorization import Authorizer
-from .api_key import MountAPIKeyMiddleware
+from .api_key import MountAPIKeyMiddleware, safe_next
 from .base import IdentityAwareMiddlewareMixin
 from .hacks.api_key_middleware_websocket_fix import (
     APIKeyCookie,
@@ -59,8 +62,18 @@ class MountPrincipalMiddleware(MountAPIKeyMiddleware, IdentityAwareMiddlewareMix
     api_key: str | list[str] | None = Field(default=None, exclude=True, description="Not used: keys come from `store`.")
     oidc: OidcLogin | None = Field(default=None, description="OIDC provider for single sign-on.")
     authorizer: Authorizer = Field(default_factory=Authorizer, description="Decides what each principal may do; the default allows everything.")
+    login_redirect: Literal["page", "oidc"] = Field(
+        default="page",
+        description="Where a browser without a session is sent: the login page, or straight to the OIDC provider (needs `oidc`).",
+    )
 
     _sessions: dict[str, _Session] = PrivateAttr(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _check_login_redirect(self) -> "MountPrincipalMiddleware":
+        if self.login_redirect == "oidc" and self.oidc is None:
+            raise ValueError("login_redirect='oidc' requires oidc to be set")
+        return self
 
     @property
     def cookie_name(self) -> str:
@@ -148,6 +161,12 @@ class MountPrincipalMiddleware(MountAPIKeyMiddleware, IdentityAwareMiddlewareMix
     def _login_links(self, app: GatewayWebApp) -> list[tuple[str, str]]:
         return [("Sign in with SSO", "/login/oidc")] if self.oidc is not None else []
 
+    def _provider_login_url(self, request: Request, next: str) -> str | None:
+        # A signed-in principal refused a page would come straight back, so only those without a session skip the form
+        if self.login_redirect == "oidc" and getattr(request.state, "principal", None) is None:
+            return f"/login/oidc?{urlencode({'next': next})}"
+        return None
+
     async def get_identity_from_credentials(
         self,
         *,
@@ -191,11 +210,11 @@ class MountPrincipalMiddleware(MountAPIKeyMiddleware, IdentityAwareMiddlewareMix
         auth_router: APIRouter = app.get_router("auth")
 
         @auth_router.get("/login")
-        async def route_login_and_add_cookie(request: Request, token: str = ""):
+        async def route_login_and_add_cookie(request: Request, token: str = "", next: str = ""):
             result = self.store.authenticate(token) if token else None
             if result is None:
                 raise HTTPException(status_code=HTTP_403_FORBIDDEN, detail=self.unauthorized_status_message)
-            response = RedirectResponse(url=app.root_path_url(request, "/"))
+            response = RedirectResponse(url=app.root_path_url(request, safe_next(next)))
             self._start_session(request, response, key_id=result[1].key_id)
             return response
 
@@ -222,7 +241,7 @@ class MountPrincipalMiddleware(MountAPIKeyMiddleware, IdentityAwareMiddlewareMix
             return self.oidc.redirect_uri or str(request.url_for("oidc_callback"))
 
         @public_router.get("/login/oidc", include_in_schema=False)
-        async def oidc_login(request: Request):
+        async def oidc_login(request: Request, next: str = ""):
             state, verifier = token_urlsafe(32), token_urlsafe(48)
             try:
                 url = await self.oidc.authorization_url(state=state, verifier=verifier, redirect_uri=redirect_uri(request))
@@ -234,7 +253,8 @@ class MountPrincipalMiddleware(MountAPIKeyMiddleware, IdentityAwareMiddlewareMix
             # `domain` should not be able to read it
             response.set_cookie(
                 self._oidc_cookie_name,
-                value=f"{state}.{verifier}",
+                # token_urlsafe and unpadded urlsafe base64 never contain "."
+                value=f"{state}.{verifier}.{urlsafe_b64encode(safe_next(next).encode()).decode().rstrip('=')}",
                 httponly=True,
                 samesite="lax",
                 max_age=int(_OIDC_LOGIN_TIMEOUT.total_seconds()),
@@ -243,7 +263,8 @@ class MountPrincipalMiddleware(MountAPIKeyMiddleware, IdentityAwareMiddlewareMix
 
         @public_router.get("/login/oidc/callback", name="oidc_callback", include_in_schema=False)
         async def oidc_callback(request: Request, code: str = "", state: str = ""):
-            expected_state, _, verifier = request.cookies.get(self._oidc_cookie_name, "").partition(".")
+            expected_state, _, rest = request.cookies.get(self._oidc_cookie_name, "").partition(".")
+            verifier, _, encoded_next = rest.partition(".")
             if not code or not state or not verifier or not compare_digest(state.encode(), expected_state.encode()):
                 raise HTTPException(status_code=HTTP_403_FORBIDDEN, detail=self.unauthorized_status_message)
             try:
@@ -254,7 +275,11 @@ class MountPrincipalMiddleware(MountAPIKeyMiddleware, IdentityAwareMiddlewareMix
                 raise HTTPException(status_code=HTTP_403_FORBIDDEN, detail=self.unauthorized_status_message) from exc
             if principal is None:
                 raise HTTPException(status_code=HTTP_403_FORBIDDEN, detail=self.unauthorized_status_message)
-            response = RedirectResponse(url=app.root_path_url(request, "/"))
+            try:
+                next = urlsafe_b64decode(encoded_next + "=" * (-len(encoded_next) % 4)).decode()
+            except (Base64Error, UnicodeDecodeError):
+                next = "/"
+            response = RedirectResponse(url=app.root_path_url(request, safe_next(next)))
             response.delete_cookie(self._oidc_cookie_name)
             subject = OidcSubject(issuer=self.oidc.issuer, subject=claims["sub"])
             self._start_session(request, response, subject=subject, groups=self._claim_groups(claims))

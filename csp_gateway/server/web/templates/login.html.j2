@@ -19,10 +19,11 @@
             <h1>Login</h1>
             <form class="centered-form" method="get" action="{{ request.scope.get('root_path', '') }}/api/v1/auth/login">
                 <input type="password" name="{{ api_key_name }}" id="{{ api_key_name }}" placeholder="API Key...">
+                {% if next %}<input type="hidden" name="next" value="{{ next }}">{% endif %}
                 <input type="submit" value="Login">
             </form>
             {% for label, href in login_links | default([]) %}
-            <a href="{{ request.scope.get('root_path', '') }}{{ href }}">{{ label }}</a>
+            <a href="{{ request.scope.get('root_path', '') }}{{ href }}{% if next %}?next={{ next | urlencode }}{% endif %}">{{ label }}</a>
             {% endfor %}
         </div>
     </body>

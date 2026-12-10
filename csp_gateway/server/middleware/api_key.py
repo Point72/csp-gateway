@@ -1,7 +1,7 @@
 from datetime import timedelta
 from secrets import token_urlsafe
 from socket import gethostname
-from urllib.parse import quote
+from urllib.parse import urlencode
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Security
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
@@ -18,6 +18,23 @@ from .hacks.api_key_middleware_websocket_fix import (
     APIKeyHeader,
     APIKeyQuery,
 )
+
+
+def safe_next(value: str | None) -> str:
+    """``value`` if it is a path on this site, else ``"/"``, so sign-in never redirects elsewhere."""
+    if value and value.startswith("/") and not value.startswith("//") and "\\" not in value:
+        return value
+    return "/"
+
+
+def requested_page(request: Request, drop: str) -> str:
+    """The root-relative path and query a request asked for, without the ``drop`` query parameter."""
+    path = request.url.path
+    root_path = request.scope.get("root_path", "")
+    if root_path and path.startswith(root_path):
+        path = path[len(root_path) :] or "/"
+    query = str(request.url.remove_query_params(drop).query)
+    return f"{path}?{query}" if query else path
 
 
 class MountAPIKeyMiddleware(AuthenticationMiddleware):
@@ -73,8 +90,8 @@ class MountAPIKeyMiddleware(AuthenticationMiddleware):
         check = self.get_check_dependency()
 
         @auth_router.get("/login")
-        async def route_login_and_add_cookie(request: Request, api_key: str = Depends(check)):
-            response = RedirectResponse(url=app.root_path_url(request, "/"))
+        async def route_login_and_add_cookie(request: Request, api_key: str = Depends(check), next: str = ""):
+            response = RedirectResponse(url=app.root_path_url(request, safe_next(next)))
             response.set_cookie(
                 self.api_key_name,
                 value=api_key,
@@ -98,16 +115,19 @@ class MountAPIKeyMiddleware(AuthenticationMiddleware):
         login_page, logout_page = self._auth_pages(app)
         login_links = self._login_links(app)
 
-        def _login_html(request: Request) -> HTMLResponse:
+        def _login_html(request: Request, next: str) -> HTMLResponse:
             if login_page is not None:
                 return HTMLResponse(login_page)
-            return app.templates.TemplateResponse(request, "login.html.j2", context={"api_key_name": self.api_key_name, "login_links": login_links})
+            return app.templates.TemplateResponse(
+                request, "login.html.j2", context={"api_key_name": self.api_key_name, "login_links": login_links, "next": next}
+            )
 
         @public_router.get("/login", response_class=HTMLResponse, include_in_schema=False)
-        async def get_login_page(token: str = "", request: Request = None):
+        async def get_login_page(token: str = "", next: str = "", request: Request = None):
             if token and token != "":
-                return RedirectResponse(url=app.root_path_url(request, app.api_path(f"/auth/login?token={token}")))
-            return _login_html(request)
+                query = urlencode({"token": token, "next": safe_next(next)})
+                return RedirectResponse(url=app.root_path_url(request, app.api_path(f"/auth/login?{query}")))
+            return _login_html(request, safe_next(next) if next else "")
 
         @public_router.get("/logout", response_class=HTMLResponse, include_in_schema=False)
         async def get_logout_page(request: Request = None):
@@ -130,10 +150,15 @@ class MountAPIKeyMiddleware(AuthenticationMiddleware):
                     },
                     status_code=403,
                 )
+            next = requested_page(request, self.api_key_name)
+            provider_url = self._provider_login_url(request, next)
+            if provider_url is not None:
+                return RedirectResponse(url=app.root_path_url(request, provider_url))
             if login_page is not None:
-                # Sent to the login page rather than rendered in place, so the reason rides the query
-                # string the page reads it from.
-                return RedirectResponse(url=app.root_path_url(request, f"/login?error={quote(self.unauthorized_status_message)}"))
+                # Sent to the login page rather than rendered in place, so the reason and the page to
+                # return to are in the query string the page reads them from.
+                query = urlencode({"error": self.unauthorized_status_message, "next": next})
+                return RedirectResponse(url=app.root_path_url(request, f"/login?{query}"))
             return app.templates.TemplateResponse(
                 request,
                 "login.html.j2",
@@ -142,8 +167,13 @@ class MountAPIKeyMiddleware(AuthenticationMiddleware):
                     "login_links": login_links,
                     "status_code": 403,
                     "detail": self.unauthorized_status_message,
+                    "next": next,
                 },
             )
+
+    def _provider_login_url(self, request: Request, next: str) -> str | None:
+        """A root-relative URL to send a refused browser request to instead of the login form, if any."""
+        return None
 
     def _login_links(self, app: GatewayWebApp) -> list[tuple[str, str]]:
         """Other ways to sign in, as (label, root-relative URL) pairs shown on the login page."""
@@ -158,6 +188,7 @@ class MountAPIKeyMiddleware(AuthenticationMiddleware):
             action=app.api_path("/auth/login"),
             fields=[{"name": self.api_key_name, "type": "password", "placeholder": "API Key..."}],
             links=self._login_links(app),
+            keep_next=True,
         )
         logout = app.ui.mount_auth_page(
             title="Logout",

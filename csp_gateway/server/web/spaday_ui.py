@@ -110,6 +110,7 @@ _SHARED_LAYOUT_ID = "shared_layout_id"
 _SHARED_LAYOUT_PARAM = "layout"
 # Seeded from `?error=` so the auth middleware can say why it turned a request away.
 _AUTH_ERROR = "auth_error"
+_AUTH_NEXT = "auth_next"
 
 # The component packages every gateway page loads. Deployments extend this rather than replace it:
 # the shell is authored against WebAwesome, the Perspective panel is the primary data view, and the
@@ -1259,6 +1260,7 @@ class GatewayUI:
         method: str = "get",
         submit: str = "Login",
         links: Iterable[tuple[str, str]] = (),
+        keep_next: bool = False,
     ) -> str:
         """The markup for a public auth page -- a login or logout form.
 
@@ -1279,6 +1281,9 @@ class GatewayUI:
         spaday import: `fields` entries are `WaInput` props (``name``, and optionally ``type``,
         ``placeholder``, ``label``, ``autocomplete``). `links` are (label, URL) pairs shown as buttons
         below the form, such as a single sign-on page.
+
+        With `keep_next`, the form and each link pass on the page's ``?next=`` value, the page to
+        return to after signing in. The links are then small GET forms so the browser encodes it.
         """
         root = getattr(self._settings, "ROOT_PATH", "") or ""
         inputs: list[Any] = []
@@ -1288,6 +1293,17 @@ class GatewayUI:
                 if spec.get(prop):
                     entry = entry.prop(prop, spec[prop])
             inputs.append(entry)
+
+        def next_input() -> Any:
+            return element("input").attr("type", "hidden").attr("name", "next").bind("value", _AUTH_NEXT)
+
+        if keep_next:
+            inputs.append(next_input())
+            link_items = [
+                element("form", next_input(), WaButton(label).prop("type", "submit"), method="get", action=f"{root}{href}") for label, href in links
+            ]
+        else:
+            link_items = [WaButton(label).prop("href", f"{root}{href}") for label, href in links]
 
         card = (
             Column(
@@ -1305,7 +1321,7 @@ class GatewayUI:
                     # Carries ROOT_PATH like every other link the UI emits, for a gateway behind a proxy.
                     action=f"{root}{action}",
                 ),
-                *(WaButton(label).prop("href", f"{root}{href}") for label, href in links),
+                *link_items,
                 gap="0.75rem",
             )
             .classes("gateway-auth")
@@ -1319,9 +1335,9 @@ class GatewayUI:
             base=root,
             packages=("webawesome",),
             layout="installed",
-            store={"dark": Js('matchMedia("(prefers-color-scheme: dark)").matches'), _AUTH_ERROR: ""},
+            store={"dark": Js('matchMedia("(prefers-color-scheme: dark)").matches'), _AUTH_ERROR: "", _AUTH_NEXT: ""},
             persist={"dark": "csp-gateway:dark"},
-            url={_AUTH_ERROR: "error"},
+            url={_AUTH_ERROR: "error", _AUTH_NEXT: "next"},
             head=AUTH_PAGE_CSS,
             title=title,
         )

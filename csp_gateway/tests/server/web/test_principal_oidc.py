@@ -288,3 +288,40 @@ def test_spaday_login_page_links():
     page, _ = MountPrincipalMiddleware(oidc=OidcLogin(issuer=ISSUER, client_id="gateway"))._auth_pages(web)
     assert "Sign in with SSO" in page
     assert "/login/oidc" in page
+
+
+def test_oidc_login_returns_to_next(browser, provider):
+    start = browser.get("/login/oidc", params={"next": "/?view=orders"}, follow_redirects=False)
+    code, state = provider.issue(start.headers["location"], {"sub": "alice-sub"})
+    response = browser.get(f"/login/oidc/callback?code={code}&state={state}", follow_redirects=False)
+    assert response.headers["location"] == "/?view=orders"
+
+
+def test_oidc_login_ignores_unsafe_next(browser, provider):
+    start = browser.get("/login/oidc", params={"next": "//evil.example"}, follow_redirects=False)
+    code, state = provider.issue(start.headers["location"], {"sub": "alice-sub"})
+    response = browser.get(f"/login/oidc/callback?code={code}&state={state}", follow_redirects=False)
+    assert response.headers["location"] == "/"
+
+
+def test_login_redirect_oidc_skips_form(free_port):
+    oidc = OidcLogin(issuer=ISSUER, client_id="gateway")
+    gateway = Gateway(
+        modules=[MountRestRoutes(force_mount_all=True), MountPrincipalMiddleware(oidc=oidc, login_redirect="oidc")],
+        channels=GatewayChannels(),
+        settings=GatewaySettings(PORT=free_port, UI_PROVIDER="spaday"),
+    )
+    gateway.start(rest=True, ui=True, _in_test=True)
+    try:
+        browser = TestClient(gateway.web_app.get_fastapi())
+        response = browser.get("/", follow_redirects=False)
+        assert response.status_code == 307
+        assert response.headers["location"] == "/login/oidc?next=%2F"
+        assert browser.get("/login").status_code == 200
+    finally:
+        gateway.stop()
+
+
+def test_login_redirect_oidc_requires_oidc():
+    with pytest.raises(ValueError, match="requires oidc"):
+        MountPrincipalMiddleware(login_redirect="oidc")
