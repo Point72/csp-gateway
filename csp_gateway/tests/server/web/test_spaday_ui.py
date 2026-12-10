@@ -1436,3 +1436,12 @@ class TestConfiguredPackagesAreServed:
 
         assert "/components/webawesome/" in page
         assert "/components/perspective/" in page
+
+    @pytest.mark.parametrize("path", [f"/components/{_EXTRA_PACKAGE.name}/extra.js", "/js/cdn/index.js"])
+    def test_assets_are_revalidated_before_reuse(self, client: TestClient, path):
+        # A package upgraded in place keeps its asset paths, so a browser must check its copy first
+        response = client.get(path)
+        assert response.headers["cache-control"] == "no-cache"
+
+        unchanged = client.get(path, headers={"if-none-match": response.headers["etag"]})
+        assert unchanged.status_code == 304

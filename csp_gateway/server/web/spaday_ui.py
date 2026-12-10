@@ -81,6 +81,8 @@ from spaday_webawesome import (
     form,
 )
 
+from .static import Revalidated
+
 if TYPE_CHECKING:
     from csp_gateway.server.web import GatewayWebApp
 
@@ -1518,7 +1520,7 @@ class GatewayUI:
             if root and path.startswith(root):
                 path = path[len(root) :] or "/"
             if isinstance(route, Mount):
-                self._web_app.app.routes.append(Mount(path, app=route.app))
+                self._web_app.app.routes.append(Mount(path, app=Revalidated(route.app)))
                 continue
             if isinstance(route, WebSocketRoute):
                 # The wire carries gateway state, so it sits behind the same dependencies as the page
