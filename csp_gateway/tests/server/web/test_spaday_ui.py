@@ -1540,3 +1540,43 @@ class TestConfiguredPackagesAreServed:
 
         unchanged = client.get(path, headers={"if-none-match": response.headers["etag"]})
         assert unchanged.status_code == 304
+
+
+class SessionWatchingModule(ExampleModule):
+    """Registers a result field of its own, as a module with its own API calls does."""
+
+    def ui(self, app) -> None:
+        app.watch_session("module_result")
+
+
+class TestSessionEndedNotice:
+    """One header notice, on every tab, when a request is refused because the session has ended."""
+
+    @staticmethod
+    def _tree(free_port, *modules, **settings) -> str:
+        gateway = Gateway(
+            modules=[SessionWatchingModule(), MountRestRoutes(force_mount_all=True), *modules],
+            channels=ExampleChannels(),
+            settings=GatewaySettings(PORT=free_port, UI_PROVIDER="spaday", **settings),
+        )
+        gateway.start(rest=True, ui=True, _in_test=True)
+        try:
+            return TestClient(gateway.web_app.get_fastapi()).get("/tree.json?token=alice_key").text
+        finally:
+            gateway.stop()
+
+    def test_notice_watches_gateway_and_module_results(self, free_port):
+        tree = self._tree(free_port, MountExternalAPIKeyMiddleware(external_validator=mock_api_key_validator_by_user))
+        assert "Your session has ended." in tree and "Sign in again" in tree
+        for result in ("action_result", "send_result", "share_layout_result", "module_result"):
+            assert f"{result}.status" in tree and f"{result}.body.detail" in tree
+        # The middleware's refusal detail, so a 403 for a missing permission does not count
+        assert '"unauthorized"' in tree
+        assert "/login?next=%2F" in tree
+
+    def test_no_notice_without_auth(self, free_port):
+        assert "Your session has ended." not in self._tree(free_port)
+
+    def test_notice_links_to_prefixed_login(self, free_port):
+        tree = self._tree(free_port, MountExternalAPIKeyMiddleware(external_validator=mock_api_key_validator_by_user), ROOT_PATH="/gw")
+        assert "/gw/login?next=%2Fgw%2F" in tree
