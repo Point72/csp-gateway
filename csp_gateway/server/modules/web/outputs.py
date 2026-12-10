@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING
 from urllib.parse import quote
 
 from fastapi import HTTPException, Request
-from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from pydantic import Field
 
 try:
@@ -209,12 +209,9 @@ class MountOutputsFolder(GatewayModule):
                 # asking for the directory itself gets the same listing as data.
                 return JSONResponse({"files": files_paths})
 
-            def iterfile():
-                with open(file_or_dir, "rb") as fp:
-                    yield from fp
-
+            # Sized when the request starts, so a log that is still being written is not chased to EOF; also serves Range requests
             media_type, _ = self._file_type(file_or_dir)
-            return StreamingResponse(iterfile(), media_type=media_type)
+            return FileResponse(file_or_dir, media_type=media_type)
 
     def ui(self, app: "GatewayUI") -> None:
         """Contribute the in-page log viewer: a file tree beside a chunked reader.
