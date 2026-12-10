@@ -15,11 +15,16 @@ function firstSelected(panel) {
   }
 }
 
+// The panel the layout opens on
+function homeTab(layout) {
+  return layout.dataset.homeTab || "workspace";
+}
+
 function selectedTab(layout) {
   const saved = layout.save();
   const active = layouts.get(layout)?.active;
   const panel = active ? layout.getPanel(active, saved) : null;
-  return firstSelected(panel ?? saved) ?? "workspace";
+  return firstSelected(panel ?? saved) ?? homeTab(layout);
 }
 
 registerHandler("gateway-open-tab", async (_event, button) => {
@@ -64,7 +69,7 @@ registerHandler("gateway-tabs", (event, layout) => {
             if (placement) await layout.ensurePanel(tab, placement);
             else await nativeOpen(tab);
           }
-          const value = tab === "workspace" ? "" : tab;
+          const value = tab === homeTab(layout) ? "" : tab;
           if ((layout.dataset.activeTab || "") !== value)
             emit(layout, "gateway-tab-change", { tab: value });
           if (repeat && state.active === tab)
@@ -79,12 +84,12 @@ registerHandler("gateway-tabs", (event, layout) => {
     };
     layout.openPanel = (tab) => state.open(tab);
     const navigate = () => {
-      const requested = layout.dataset.activeTab || "workspace";
+      const requested = layout.dataset.activeTab || homeTab(layout);
       const names = [...layout.children].map((frame) =>
         frame.getAttribute("name"),
       );
       state
-        .open(names.includes(requested) ? requested : "workspace")
+        .open(names.includes(requested) ? requested : homeTab(layout))
         .catch((error) =>
           console.error("Gateway tab navigation failed", error),
         );
@@ -102,7 +107,7 @@ registerHandler("gateway-tabs", (event, layout) => {
     event.type === "regular-layout-select"
       ? event.detail.name
       : selectedTab(layout);
-  const value = tab === "workspace" ? "" : tab;
+  const value = tab === homeTab(layout) ? "" : tab;
   if ((layout.dataset.activeTab || "") !== value)
     emit(layout, "gateway-tab-change", { tab: value });
   state.activate(tab);

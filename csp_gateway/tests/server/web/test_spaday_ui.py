@@ -1321,6 +1321,101 @@ class TestMainWithoutTabs:
         assert "spaday-dagre" not in tree
 
 
+class NamedPanelsModule(ExampleModule):
+    """Adds two named main panels, and the workspace when asked, the way any module adds to the main region."""
+
+    workspace: bool = False
+
+    def ui(self, app) -> None:
+        from spaday import element
+        from spaday.components.shell import Region
+
+        if self.workspace:
+            app.add(Region.MAIN, element("p").text("workspace content"))
+        app.add(Region.MAIN, element("p").text("first content"), name="first", label="First")
+        app.add(Region.MAIN, element("p").text("second content"), name="second", label="Second")
+
+
+def _main_layout(tree):
+    """The main regular-layout node and its frames by name."""
+    if isinstance(tree, dict):
+        if tree.get("props", {}).get("id") == {"Str": "gateway-main-layout"}:
+            return tree, {frame["props"]["name"]["Str"]: frame["props"] for frame in tree["slots"]["default"]}
+        children = tree.values()
+    elif isinstance(tree, list):
+        children = tree
+    else:
+        return None
+    for child in children:
+        found = _main_layout(child)
+        if found:
+            return found
+    return None
+
+
+class TestNamedMainPanels:
+    """Named main-region contributions are frames of the main layout, open from the start."""
+
+    @pytest.fixture(params=[False, True], ids=["alone", "with-workspace"])
+    def client(self, request, free_port):
+        gateway = Gateway(
+            modules=[NamedPanelsModule(workspace=request.param), MountRestRoutes(force_mount_all=True)],
+            channels=ExampleChannels(),
+            settings=GatewaySettings(PORT=free_port, UI_PROVIDER="spaday"),
+        )
+        gateway.start(rest=True, ui=True, _in_test=True)
+        try:
+            yield request.param, TestClient(gateway.web_app.get_fastapi())
+        finally:
+            gateway.stop()
+
+    def test_named_panels_open_in_the_main_layout(self, client):
+        workspace, client = client
+        tree = json.loads(client.get("/tree.json").text)
+        layout, frames = _main_layout(tree)
+        expected = ["workspace", "first", "second"] if workspace else ["first", "second"]
+        assert list(frames) == expected
+        assert layout["props"]["layout"] == {
+            "Map": {"type": {"Str": "tab-layout"}, "tabs": {"List": [{"Str": name} for name in expected]}, "selected": {"Int": 0}}
+        }
+        assert layout["props"]["data-home-tab"] == {"Str": expected[0]}
+        assert all("data-no-close" in props for props in frames.values())
+        assert '--regular-layout-first--title: "First"' in layout["props"]["style"]["Str"]
+        assert "No UI panels are configured." not in json.dumps(tree)
+
+
+class TestMainPanelNames:
+    def test_name_must_be_a_plain_identifier(self):
+        from spaday import element
+        from spaday.components.shell import Region
+
+        ui = spaday_ui.GatewayUI(web_app=None, settings=GatewaySettings(PORT=0))
+        for name in ("", "two words", 'quote"'):
+            with pytest.raises(ValueError, match="name"):
+                ui.add(Region.MAIN, element("div"), name=name)
+
+    def test_name_is_only_for_the_main_region(self):
+        from spaday import element
+        from spaday.components.shell import Region
+
+        ui = spaday_ui.GatewayUI(web_app=None, settings=GatewaySettings(PORT=0))
+        with pytest.raises(ValueError, match="main region"):
+            ui.add(Region.DRAWER_RIGHT, element("div"), name="panel")
+
+    def test_names_are_unique_across_panels_and_tabs(self):
+        from spaday import element
+        from spaday.components.shell import Region
+
+        ui = spaday_ui.GatewayUI(web_app=None, settings=GatewaySettings(PORT=0))
+        ui.add(Region.MAIN, element("div"), name="panel")
+        ui.add_tab("tab", "Tab", element("div"))
+        for name in ("panel", "tab", "workspace", "send"):
+            with pytest.raises(ValueError, match="already"):
+                ui.add(Region.MAIN, element("div"), name=name)
+        with pytest.raises(ValueError, match="already"):
+            ui.add_tab("panel", "Panel", element("div"))
+
+
 # A stand-in for a deployment's own element library: a real package, with a real asset to serve.
 _EXTRA_PACKAGE = ComponentPackage(
     name="csp-gateway-test-extra",
