@@ -1,6 +1,8 @@
 import asyncio
 from collections import OrderedDict
 from collections.abc import Iterable
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from datetime import date, datetime, timedelta
 from hashlib import sha256
 from io import BytesIO
@@ -23,7 +25,7 @@ from fastapi.exceptions import WebSocketException
 from perspective import Client, Server, Table
 from pydantic import BaseModel, Field, PrivateAttr, field_validator, model_validator
 from starlette.status import WS_1008_POLICY_VIOLATION
-from starlette.websockets import WebSocketDisconnect
+from starlette.websockets import WebSocketDisconnect, WebSocketState
 from typing_extensions import TypeAliasType
 
 from csp_gateway.server import ChannelSelection, GatewayChannels, GatewayModule
@@ -604,19 +606,30 @@ class MountPerspectiveTables(GatewayModule):
         # NOTE: We use an internal API here
         self._check_unused_tables(object.__getattribute__(app.gateway, "channels"))
 
+        # One worker for every client: requests stay serialized as they were on the event loop, so
+        # concurrent queries do not starve the table updates feeding the viewers
+        executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="perspective")
+
         async def websocket_handler(websocket: WebSocket) -> None:
             # A Perspective client can open any table, so this needs `read` on every channel
             decision = authorize(websocket, "read", ALL_CHANNELS)
             if not decision.allowed:
                 raise WebSocketException(code=WS_1008_POLICY_VIOLATION, reason=decision.reason)
             loop = asyncio.get_running_loop()
+
+            async def send(msg: bytes) -> None:
+                # A reply can still be in flight when the client leaves
+                with suppress(WebSocketDisconnect):
+                    await websocket.send_bytes(msg)
+
             # Perspective replies from whichever thread handled the request, so schedule sends on the loop thread-safely
-            session = self._server.new_session(lambda msg: loop.call_soon_threadsafe(loop.create_task, websocket.send_bytes(msg)))
+            session = self._server.new_session(lambda msg: loop.call_soon_threadsafe(loop.create_task, send(msg)))
             try:
                 await websocket.accept()
-                while True:
+                # A reply to a client that already left marks the socket disconnected without a disconnect message
+                while websocket.application_state == WebSocketState.CONNECTED:
                     # A request on a large view can take seconds; handle it off the event loop so other routes are served
-                    await asyncio.to_thread(session.handle_request, await websocket.receive_bytes())
+                    await loop.run_in_executor(executor, session.handle_request, await websocket.receive_bytes())
             except WebSocketDisconnect:
                 # ignore
                 ...
