@@ -161,7 +161,16 @@ def test_mirror_state(by_key, tmpdir):
     new_gateway = MyGateway(modules=[mirror], channels=MyGatewayChannels())
     new_gateway.start(block=False, realtime=True, rest=False, starttime=datetime(2020, 1, 1))
     try:
-        time.sleep(0.5)
+        # Starting takes longer on slow CI runners, so wait for the replayed state instead of a fixed time
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            if (
+                new_gateway.running
+                and len(new_gateway.channels.state("my_channel").query()) == 1
+                and len(new_gateway.channels.state("my_list_channel").query()) == 2
+            ):
+                break
+            time.sleep(0.1)
         state = new_gateway.channels.state("my_channel")
         assert isinstance(state, State)
         assert len(state.query()) == 1
