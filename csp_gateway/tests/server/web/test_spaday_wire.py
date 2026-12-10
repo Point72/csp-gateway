@@ -213,3 +213,54 @@ class TestTenancy:
         ui._host_tenant("dave", {"user": "dave"})
         dave_model, _ = ui._tenant_models["dave"]["staging"]
         assert dave_model.rows == [{"user": "seeded"}]
+
+
+class Other(BaseModel):
+    count: int = 0
+
+
+class OtherModule(GatewayModule):
+    handle: Any = None
+
+    def connect(self, channels: ExampleChannels) -> None: ...
+
+    def ui(self, app) -> None:
+        self.handle = app.model("other", Other)
+
+
+class TestSeveralModels:
+    def test_each_wire_mirrors_its_own_model(self):
+        # Without a model selector every wire mirrors the first model the socket sends, so a second
+        # namespace would show the first one's fields.
+        gateway = Gateway(
+            modules=[ExampleModule(), PublishingModule(), OtherModule(), MountRestRoutes(force_mount_all=True)],
+            channels=ExampleChannels(),
+            settings=GatewaySettings(PORT=_free_port(), UI_PROVIDER="spaday"),
+        )
+        gateway.start(rest=True, ui=True, _in_test=True)
+        try:
+            page = TestClient(gateway.web_app.get_fastapi()).get("/").text
+            assert _wires(page) == {"staging": "Rows", "other": "Other"}
+        finally:
+            gateway.stop()
+
+    def test_model_type_names_must_be_unique(self):
+        gateway = Gateway(
+            modules=[ExampleModule(), PublishingModule(), MountRestRoutes(force_mount_all=True)],
+            channels=ExampleChannels(),
+            settings=GatewaySettings(PORT=_free_port(), UI_PROVIDER="spaday"),
+        )
+        gateway.start(rest=True, ui=True, _in_test=True)
+        try:
+            with pytest.raises(ValueError, match="Rows"):
+                gateway.web_app.ui.model("more_staging", Rows)
+        finally:
+            gateway.stop()
+
+
+def _wires(page: str) -> dict[str, str | None]:
+    """Each wire's namespace and the model type it selects, from the page's `connectStore` calls."""
+    import re
+
+    calls = re.findall(r'connectStore\(store, client\d+, [^,]+, \{[^}]*\}, "([^"]+)"(?:, \w+, "([^"]+)")?\)', page)
+    return {namespace: model or None for namespace, model in calls}

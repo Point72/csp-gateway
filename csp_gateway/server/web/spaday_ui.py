@@ -321,6 +321,10 @@ class GatewayUI:
         """
         if namespace in self._models:
             raise ValueError(f"UI model namespace already declared: {namespace}")
+        # The page's wires pick their model by type name, so two namespaces cannot share one.
+        taken = next((other for other, declared in self._models.items() if declared.__name__ == model.__name__), None)
+        if taken is not None:
+            raise ValueError(f"UI model type {model.__name__} is already declared for namespace {taken}")
         self._models[namespace] = model
         return ModelHandle(self, namespace, model)
 
@@ -1483,7 +1487,8 @@ class GatewayUI:
         wire: Any = None
         routes: list = []
         if self._models:
-            wire = [Wire("/ws", namespace=namespace) for namespace in self._models]
+            # Every wire receives every model the tenant hosts, so each selects its own by type name.
+            wire = [Wire("/ws", namespace=namespace, model=model.__name__) for namespace, model in self._models.items()]
             routes = [WebSocketRoute("/ws", self._ws_endpoint())]
         # Built rather than mounted, so each route can be registered where it belongs: spaday's own
         # routes carry no FastAPI dependencies, and the page and tree have to. The ROOT_PATH prefix
