@@ -263,3 +263,26 @@ def test_subjects_persist(tmp_path):
     path = str(tmp_path / "principals.json")
     _store(path=path).add_principal(Principal(id="carol", oidc_subjects=[OidcSubject(issuer=ISSUER, subject="c-1")]))
     assert _store(path=path).find_subject(ISSUER, "c-1").id == "carol"
+
+
+def test_set_groups_changes_runtime_principal(tmp_path):
+    path = str(tmp_path / "principals.json")
+    store = _store(path=path)
+    store.add_principal(Principal(id="bob", groups=["ops"]))
+    _, token = store.create_key("bob")
+    updated = store.set_groups("bob", ["ops", "admins"])
+    assert updated.groups == ["ops", "admins"]
+    assert store.get("bob").groups == ["ops", "admins"]
+    principal, _ = store.authenticate(token)
+    assert principal.groups == ["ops", "admins"]
+    assert _store(path=path).get("bob").groups == ["ops", "admins"]
+
+
+def test_set_groups_refuses_config_principal():
+    with pytest.raises(ValueError):
+        _store().set_groups("alice", ["admins"])
+
+
+def test_set_groups_unknown_principal():
+    with pytest.raises(KeyError):
+        _store().set_groups("nobody", ["admins"])

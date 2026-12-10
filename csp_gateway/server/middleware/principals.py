@@ -179,6 +179,17 @@ class PrincipalStore(BaseModel):
                 del self._by_hash[key.hash]
             self._save()
 
+    def set_groups(self, principal_id: str, groups: list[str]) -> Principal:
+        """Replace a runtime principal's groups."""
+        with self._lock:
+            if principal_id not in self._principals:
+                raise KeyError(principal_id)
+            if principal_id in self._fixed_principals:
+                raise ValueError(f"Principal {principal_id!r} is defined in configuration")
+            with self._commit():
+                self._principals[principal_id].groups = list(groups)
+            return self._principals[principal_id].model_copy(deep=True)
+
     def create_key(self, principal_id: str, name: str = "", expires: datetime | None = None) -> tuple[ApiKey, str]:
         """Create a key for a principal. Returns the key and its secret, which is not stored and cannot be retrieved again."""
         with self._lock:
