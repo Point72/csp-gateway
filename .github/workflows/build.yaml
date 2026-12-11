@@ -36,8 +36,7 @@ jobs:
         platform:
           - name: ubuntu-24.04
             os: ubuntu-24.04
-          - name: ubuntu-24.04-arm
-            os: ubuntu-24.04-arm
+          # No ubuntu-24.04-arm: csp publishes no Linux ARM64 wheel and fails to build from source there.
           - name: macos-26
             os: macos-26
           - name: windows-2025
