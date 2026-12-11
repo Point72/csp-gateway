@@ -54,12 +54,21 @@ jobs:
           - version: "3.14"
             cibuildwheel: "cp314"
             primary: false
-        # Build Python 3.12 and 3.13 only for tag releases.
+        # Tag releases build every version on every platform.
+        # Other runs build 3.11 everywhere, and 3.14 on Linux.
         exclude:
           - python:
               version: ${{ startsWith(github.ref, 'refs/tags/v') && 'none' || '3.12' }}
           - python:
               version: ${{ startsWith(github.ref, 'refs/tags/v') && 'none' || '3.13' }}
+          - platform:
+              name: macos-26
+            python:
+              version: ${{ startsWith(github.ref, 'refs/tags/v') && 'none' || '3.14' }}
+          - platform:
+              name: windows-2025
+            python:
+              version: ${{ startsWith(github.ref, 'refs/tags/v') && 'none' || '3.14' }}
         include:
           - target: native
             dist_path: dist
@@ -196,8 +205,11 @@ jobs:
     needs: build
     strategy:
       matrix:
-        os: [ubuntu-24.04, macos-26]
+        os: [ubuntu-24.04, macos-26, windows-2025]
         python-version: ["3.11"]
+        include:
+          - os: ubuntu-24.04
+            python-version: "3.14"
 
     steps:
       - name: Checkout
@@ -217,6 +229,7 @@ jobs:
 
       - name: Install wheels
         run: uv pip install `ls csp_gateway-*.whl`[develop] --target .
+        shell: bash
 
       - name: Test
         run: |
