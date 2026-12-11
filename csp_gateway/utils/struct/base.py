@@ -1,5 +1,7 @@
 import inspect
 import threading
+import weakref
+from _weakref import _remove_dead_weakref
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
@@ -32,6 +34,8 @@ __all__ = (
     "ValidatorFn",
     "ValidatorMode",
     "claim_lookup",
+    "disable_weak_lookup",
+    "enable_weak_lookup",
     "global_lookup",
     "incoming",
     "is_gateway_struct_like",
@@ -46,6 +50,9 @@ _global_registry: dict[str, Any] = {}
 
 # Class-specific registry: maps (class, ID) -> instance
 _class_registry: dict[tuple, Any] = {}
+
+# Whether the registries hold each instance through one _WeakEntry, so it resolves only while something else holds it.
+_WEAK_LOOKUP = False
 
 # Bumped on every validator registration/clear so per-class resolved caches invalidate without having
 # to know which classes in which MRO were affected.
@@ -92,7 +99,7 @@ def claim_lookup(value: Any) -> Iterator[None]:
     with _CLAIM_LOCK:
         claimed: dict[Any, Any] = {}
         for record in records:
-            other = claimed.get(record.id, _global_registry.get(record.id))
+            other = claimed.get(record.id, global_lookup(record.id))
             if other is not None and other is not record:
                 raise LookupConflict(f"id already in use: {record.id}")
             claimed[record.id] = record
@@ -142,9 +149,51 @@ def global_lookup(id: IdType, cls: type[T] | None = None) -> T | None:
     Returns:
         The instance if found, None otherwise.
     """
-    if cls is not None:
-        return _class_registry.get((cls, id))
-    return _global_registry.get(id)
+    entry = _global_registry.get(id) if cls is None else _class_registry.get((cls, id))
+    return entry() if type(entry) is _WeakEntry else entry
+
+
+class _WeakEntry(weakref.ref):
+    """A weak registry entry that drops itself from both registries once its instance is gone."""
+
+    __slots__ = ("cls", "id")
+
+    def __new__(cls, instance: Any, id: IdType) -> Self:
+        self = super().__new__(cls, instance, _evict)
+        self.cls, self.id = type(instance), id
+        return self
+
+
+def _evict(entry: _WeakEntry) -> None:
+    # Runs on whichever thread drops the last reference. Each removal is atomic and only of a dead entry, so
+    # an instance registered under the same ID since stays.
+    _remove_dead_weakref(_global_registry, entry.id)
+    _remove_dead_weakref(_class_registry, (entry.cls, entry.id))
+
+
+def enable_weak_lookup() -> None:
+    """Hold registered instances weakly: ``lookup`` and ``global_lookup`` resolve an ID only while
+    something else, such as a state or a csp edge, still references its instance, so replaced records are released.
+
+    Instances registered before the call move over; switch before records are created by other threads.
+    """
+    global _WEAK_LOOKUP
+    _WEAK_LOOKUP = True
+    # Copies, not views: a collection while walking can evict entries.
+    for registry in (_global_registry, _class_registry):
+        for key, instance in registry.copy().items():
+            if type(instance) is not _WeakEntry:
+                registry[key] = _WeakEntry(instance, key if registry is _global_registry else key[1])
+
+
+def disable_weak_lookup() -> None:
+    """Hold every registered instance for the life of the process (the default); instances still alive move back."""
+    global _WEAK_LOOKUP
+    _WEAK_LOOKUP = False
+    for registry in (_global_registry, _class_registry):
+        for key, entry in registry.copy().items():
+            if type(entry) is _WeakEntry and (instance := entry()) is not None:
+                registry[key] = instance
 
 
 class GatewayLookupMixin:
@@ -190,14 +239,15 @@ class GatewayLookupMixin:
         if getattr(type(self), "_include_in_lookup", True):
             id = getattr(self, "id", None)
             if id is not None:
-                _global_registry[id] = self
-                _class_registry[(type(self), id)] = self
+                entry = _WeakEntry(self, id) if _WEAK_LOOKUP else self
+                _global_registry[id] = entry
+                _class_registry[(type(self), id)] = entry
 
     def _unregister(self) -> None:
         id = getattr(self, "id", None)
-        if _global_registry.get(id) is self:
+        if global_lookup(id) is self:
             del _global_registry[id]
-        if _class_registry.get((type(self), id)) is self:
+        if global_lookup(id, type(self)) is self:
             del _class_registry[(type(self), id)]
 
     @classmethod
@@ -222,7 +272,7 @@ class GatewayLookupMixin:
         Returns:
             The instance if found in this class's registry, None otherwise.
         """
-        return _class_registry.get((cls, id))
+        return global_lookup(id, cls)
 
 
 class GatewayPydanticMixin:
