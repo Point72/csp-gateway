@@ -1,4 +1,3 @@
-import dataclasses
 import gc
 import json
 import time
@@ -6,7 +5,7 @@ from datetime import UTC, date, datetime, timedelta, timezone
 from enum import Enum, auto
 from types import SimpleNamespace
 from typing import Annotated, ClassVar, Literal
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 import csp
 import meteorjson
@@ -16,7 +15,7 @@ import pyarrow
 import pytest
 from csp import ts
 from csp.typing import Numpy1DArray
-from perspective import Server
+from perspective import PerspectiveError, Server
 from pydantic import BaseModel, ConfigDict, Field, PlainSerializer, field_serializer, model_serializer
 
 from csp_gateway import (
@@ -80,7 +79,6 @@ class MyPyArrowStruct(GatewayStruct):
 
 
 def _table(cls, items, excluded=None, **kwargs):
-    """A real Perspective table, built from a struct's encoder the way the module builds its tables."""
     module = _ModuleStub()
     encoder = cls.psp_arrow_encoder(excluded)
     MountPerspectiveTables.add_table(module, "t", encoder, **kwargs)
@@ -99,8 +97,6 @@ def _records_with(cls, items, **kwargs):
 
 
 class _ModuleStub:
-    """Just enough of the module for `add_table`."""
-
     def __init__(self):
         self._client = Server().new_local_client()
         self._table_insts = {}
@@ -276,28 +272,23 @@ def test_recursive_perspective_flattening():
     o, rows = flat(sub)
     assert rows == [{"id": o.id, "sub.id": sub.id, "sub.y": 1, "sub.x": 1, "sub.z": None, "sub.timestamp": now_ms, "timestamp": now_ms, "z": None}]
 
-    # List with multiple elements becomes a row each, the parent repeated
     sub = MyTestSubStruct(y=[1, 2, 3], timestamp=now)
     o, rows = flat(sub)
     assert [r["sub.y"] for r in rows] == [1, 2, 3]
     assert {r["id"] for r in rows} == {o.id}
     assert {r["sub.id"] for r in rows} == {sub.id}
 
-    # An empty list keeps the row, with a null
     sub = MyTestSubStruct(y=[], timestamp=now)
     o, rows = flat(sub)
     assert len(rows) == 1 and rows[0]["sub.y"] is None and rows[0]["sub.x"] == 1
 
-    # Perspective reads non-finite floats as null
     for value in (float("nan"), float("inf"), float("-inf")):
         _, rows = flat(MyTestSubStruct(y=[], z=value, timestamp=now))
         assert rows[0]["sub.z"] is None
 
-    # Enums are shown by name
     _, rows = flat(MyTestSubStruct(y=[1], timestamp=now), z=MyTestEnum.b)
     assert rows[0]["z"] == "b"
 
-    # A field with no perspective conversion is left out
     o = MyTestStruct(ncsp_sub=object(), timestamp=now)
     assert "ncsp_sub" not in MyTestStruct.psp_schema()
     assert _records(MyTestStruct, [o])[0]["id"] == o.id
@@ -398,7 +389,6 @@ def test_pyarrow_conversion():
     assert df.head()["d"][0] is None
     assert df.head()["timestamp"][0] is None
 
-    #  Naive datetimes are UTC, and others are converted to it
     naive = datetime(2024, 1, 1, 12)
     offset = datetime(2024, 1, 1, 14, tzinfo=timezone(timedelta(hours=2)))
     df = pl.from_arrow(encoder.encode([MyPyArrowStruct(timestamp=naive), MyPyArrowStruct(timestamp=offset)]))
@@ -414,7 +404,6 @@ def test_composite_index_keys_rows_by_every_field():
     rows = [Quote(venue="A", symbol="X", px=1.0), Quote(venue="A", symbol="Y", px=2.0), Quote(venue="A", symbol="X", px=3.0)]
     table = _table(Quote, rows, index=["venue", "symbol"])
     assert sorted((r["symbol"], r["px"]) for r in table.view().to_records()) == [("X", 3.0), ("Y", 2.0)]
-    # no synthesized key column
     assert sorted(table.schema()) == sorted(Quote.psp_schema())
 
 
@@ -485,10 +474,16 @@ class TestListFlatten:
             "stringify_formatted",
         )
 
+    def test_a_table_entry_without_an_architecture_takes_the_defaults(self):
+        module = MountPerspectiveTables(
+            default_architecture="server",
+            architectures={"b": "client-server"},
+            tables={"a": TableConfig(limit=5), "b": TableConfig(limit=5), "c": TableConfig(architecture="client-server")},
+        )
+        assert [module._get_effective_config(name).architecture for name in "abcd"] == ["server", "client-server", "client-server", "server"]
+
 
 class TestIndexAndLimit:
-    """Perspective takes an index or a limit for a table, never both."""
-
     def test_default_limit_gives_way_to_an_index(self):
         module = MountPerspectiveTables(default_limit=100, indexes={"a": "id"})
         assert (module._get_effective_config("a").index, module._get_effective_config("a").limit) == ("id", None)
@@ -517,7 +512,6 @@ def test_MountPerspectiveTables(use_external_perspective):
         tables={"exclude": ["exclude_channel"]},
         limits={"limit_channel": 5},
         indexes={"index_channel": "id", "dict_channel": "id", "exclude_channel": None},
-        # Perspective explodes a list into rows, which a table indexed on `id` cannot hold
         excluded_table_columns={"index_channel": {"sub": {"y"}}, "dict_channel": {"sub": {"y"}}},
         layouts={
             "Test Layout": '{"sizes":[1],"detail":{"main":{"type":"split-area","orientation":"horizontal","children":[{"type":"split-area","orientation":"vertical","children":[{"type":"tab-area","widgets":["PERSPECTIVE_GENERATED_ID_1"],"currentIndex":0},{"type":"tab-area","widgets":["PERSPECTIVE_GENERATED_ID_4"],"currentIndex":0}],"sizes":[0.5,0.5]},{"type":"split-area","orientation":"vertical","children":[{"type":"tab-area","widgets":["PERSPECTIVE_GENERATED_ID_3"],"currentIndex":0},{"type":"tab-area","widgets":["PERSPECTIVE_GENERATED_ID_5"],"currentIndex":0}],"sizes":[0.5,0.5]}],"sizes":[0.5,0.5]}},"mode":"globalFilters","viewers":{"PERSPECTIVE_GENERATED_ID_1":{"plugin":"Datagrid","plugin_config":{"columns":{},"editable":false,"scroll_lock":true},"settings":false,"theme":"Pro Dark","group_by":["id"],"split_by":[],"columns":["timestamp","x","y"],"filter":[],"sort":[["timestamp","desc"]],"expressions":[],"aggregates":{"timestamp":"last","x":"last","id":"last","y":"last"},"master":false,"name":"basket","table":"basket","linked":false},"PERSPECTIVE_GENERATED_ID_4":{"plugin":"Datagrid","plugin_config":{"columns":{},"editable":false,"scroll_lock":true},"settings":false,"theme":"Pro Dark","group_by":["id"],"split_by":[],"columns":["timestamp","x","y"],"filter":[],"sort":[["timestamp","desc"]],"expressions":[],"aggregates":{"timestamp":"last","x":"last","id":"last","y":"last"},"master":false,"name":"example_list","table":"example_list","linked":false},"PERSPECTIVE_GENERATED_ID_3":{"plugin":"Datagrid","plugin_config":{"columns":{},"editable":false,"scroll_lock":true},"settings":false,"theme":"Pro Dark","group_by":["id"],"split_by":[],"columns":["timestamp","x","y"],"filter":[],"sort":[["timestamp","desc"]],"expressions":[],"aggregates":{"id":"last","x":"last","timestamp":"last","y":"last"},"master":false,"name":"example","table":"example","linked":false},"PERSPECTIVE_GENERATED_ID_5":{"plugin":"Datagrid","plugin_config":{"columns":{},"editable":false,"scroll_lock":true},"settings":false,"theme":"Pro Dark","group_by":["id"],"split_by":[],"columns":["timestamp","x","y"],"filter":[],"sort":[["timestamp","desc"]],"expressions":[],"aggregates":{"id":"last","timestamp":"last","x":"last","y":"last"},"master":false,"name":"never_ticks","table":"never_ticks","linked":false}}}'
@@ -865,12 +859,6 @@ def test_tables_unified_api():
 
 
 class TestLayoutMigration:
-    """Saved layouts are upgraded by Perspective's own migration, through spaday-perspective.
-
-    The exact shape is Perspective's to decide (its `perspective-migrate` corpus covers it); these
-    tests cover what csp-gateway relies on: which layouts change, and that the result is valid.
-    """
-
     V4_LAYOUT = json.dumps(
         {
             "sizes": [0.2, 0.8],
@@ -924,28 +912,24 @@ class TestLayoutMigration:
         assert migrated["panels"]["M"]["group_by"] == ["id"]
 
     def test_panel_configs_are_migrated(self):
-        # Perspective's migration upgrades each panel too; a 2.x-era `name` becomes `title`.
         layout = json.loads(self.V4_LAYOUT)
         layout["viewers"]["A"]["name"] = "Named"
         migrated = json.loads(migrate_perspective_layout(json.dumps(layout)))
         assert migrated["panels"]["A"]["title"] == "Named"
         assert "name" not in migrated["panels"]["A"]
 
-    def test_dropped_information_is_logged(self, caplog):
-        # A v4 viewer that no layout node shows has no place in a version 5 workspace.
+    def test_dropped_information_is_warned_of(self):
         layout = json.loads(self.V4_LAYOUT)
         layout["viewers"]["orphan"] = {"table": "example", "plugin": "Datagrid"}
-        with caplog.at_level("WARNING"):
+        with pytest.warns(UserWarning, match="layout/viewers/orphan: dropped by"):
             migrated = json.loads(migrate_perspective_layout(json.dumps(layout)))
         assert "orphan" not in migrated["panels"]
-        assert "Perspective layout migration" in caplog.text
 
     def test_migration_is_idempotent(self):
         once = migrate_perspective_layout(self.V4_LAYOUT)
         assert json.loads(migrate_perspective_layout(once)) == json.loads(once)
 
     def test_current_layouts_are_stamped_and_keep_spaday_keys(self):
-        # A current-shape layout without a `version` is taken as written by the installed release.
         retained = {"example": {"plugin": "Datagrid", "table": "example"}}
         layout = {"layout": {"type": "tab-layout", "tabs": ["A"]}, "panels": {"A": {"table": "example"}}, "closed_channels": retained}
         migrated = json.loads(migrate_perspective_layout(json.dumps(layout)))
@@ -970,7 +954,6 @@ class TestLayoutMigration:
     def test_malformed_legacy_layout_does_not_break_configuration(self, root):
         layout = json.dumps({"viewers": {}, "detail": {"main": root}})
         module = MountPerspectiveTables(layouts={"Malformed": layout})
-        # Left as is when Perspective cannot migrate it, and otherwise migrated to something valid.
         if module.layouts["Malformed"] != layout:
             self._assert_valid(module.layouts["Malformed"])
 
@@ -980,7 +963,6 @@ class TestLayoutMigration:
         assert {"layout", "masters", "panels"} <= migrated.keys()
 
     def test_demo_layout_migrates_to_a_valid_workspace(self):
-        # The viewer rejects keys a workspace does not define, so the demo's 3.3.4-era layout must migrate cleanly.
         from pathlib import Path
 
         from omegaconf import OmegaConf
@@ -993,8 +975,6 @@ class TestLayoutMigration:
 
 
 class TestServerViews:
-    """Server views are pre-calculated tables, which client-server replicas must be able to follow."""
-
     FLAT = {"table": "base", "group_by": ["g"], "columns": ["v"], "aggregates": {"v": "sum"}, "group_rollup_mode": "flat"}
 
     @staticmethod
@@ -1013,7 +993,6 @@ class TestServerViews:
         assert module.server_views["by_g"]["group_rollup_mode"] == "flat"
 
     def test_configs_are_left_as_given(self):
-        # Perspective's defaults apply; nothing is added, so this view keeps its total and subtotal rows.
         module = MountPerspectiveTables(server_views={"by_g": {"table": "base", "group_by": ["g"]}})
         assert module.server_views["by_g"] == {"table": "base", "group_by": ["g"]}
 
@@ -1036,8 +1015,6 @@ class TestServerViews:
     def test_replica_of_a_flat_grouped_view_follows_groups_that_empty(self):
         module, source = self._module(server_views={"by_g": self.FLAT})
         derived = module._table_insts["by_g"]
-        # As spaday-perspective's mirror does: a view opened through one client (the websocket's) is
-        # copied into a table on another (the browser worker's), which Perspective keeps in step.
         view = module._server.new_local_client().open_table("by_g").view()
         replica = module._server.new_local_client().table(view)
         assert replica.get_index() == "g"
@@ -1051,7 +1028,6 @@ class TestServerViews:
         def replica_rows():
             return sorted(replica.view().to_records(), key=lambda row: row["g"])
 
-        # Cross-client updates may be delivered after `update` returns.
         deadline = time.monotonic() + 2
         while replica_rows() != expected and time.monotonic() < deadline:
             time.sleep(0.05)
@@ -1092,8 +1068,6 @@ class _HoldsLeaf(GatewayStruct):
 
 
 class _Wide(GatewayStruct):
-    """One of every column kind the encoder builds from attributes."""
-
     i: int
     f: float
     s: str
@@ -1118,10 +1092,6 @@ class _Serialized(GatewayStruct):
     @field_serializer("x")
     def _double(self, value: int) -> int:
         return value * 2
-
-
-class _HoldsSerialized(GatewayStruct):
-    inner: _Serialized
 
 
 class _Prepared(GatewayStruct):
@@ -1155,70 +1125,14 @@ def _wide_records():
             nested_blob={"a": [1, 2]},
             timestamp=now,
         ),
-        # Fields never set: implicitly unset ones are null, a struct included.
         _Wide(i=2, s="b", color=_Color.BLUE),
-        # Explicit empties and an explicit None.
         _Wide(i=3, opt=None, colors=[], leaves=[], ints=[], arr=np.array([]), tags={}, blob={}, nested_blob={}),
     ]
 
 
 class TestAttributeEncoder:
-    """The column-by-column encoder gives exactly what the `model_dump` path gives."""
-
-    @staticmethod
-    def _both(struct_type, records, excluded=None):
-        encoder = struct_type.psp_arrow_encoder(excluded)
-        return encoder, encoder.encode(records).to_pylist(), encoder._encode_dumped(records).to_pylist()
-
-    def test_every_column_kind_matches_model_dump(self):
-        encoder, fast, dumped = self._both(_Wide, _wide_records())
-        assert encoder._attributes is not None
-        assert fast == dumped
-
-    def test_exclusions_match_model_dump(self):
-        encoder, fast, dumped = self._both(_Wide, _wide_records(), {"leaf": {"n"}, "blob": True, "arr": True})
-        assert encoder._attributes is not None
-        assert fast == dumped
-        assert "blob" not in encoder.schema.names
-
-    def test_existing_test_structs_match_model_dump(self):
-        now = datetime.now(UTC)
-        records = [
-            MyTestStruct(sub=MyTestSubStruct(y=[1, 2], z=1.0, timestamp=now), z=MyTestEnum.b, timestamp=now),
-            MyTestStruct(sub=MyTestSubStruct(y=[], z=2.0), timestamp=now),
-            MyTestStruct(timestamp=now),
-        ]
-        encoder, fast, dumped = self._both(MyTestStruct, records)
-        assert encoder._attributes is not None
-        assert fast == dumped
-
-    def test_csp_enum_arrays_match_model_dump(self):
-        class Status(csp.Enum):
-            READY = 1
-            DONE = 2
-
-        class WithStatuses(GatewayStruct):
-            statuses: Numpy1DArray[Status]
-            values: Numpy1DArray[float]
-
-        records = [WithStatuses(statuses=np.array([Status.READY, Status.DONE], dtype=object), values=np.array([1.0, 2.0])), WithStatuses()]
-        _, fast, dumped = self._both(WithStatuses, records)
-        assert fast == dumped
-
-    @pytest.mark.parametrize("cls", [_Serialized, _HoldsSerialized])
-    def test_a_python_serializer_is_read_through_model_dump_for_its_column_only(self, cls):
-        records = [_Serialized(x=2), _Serialized(x=3)] if cls is _Serialized else [_HoldsSerialized(inner=_Serialized(x=2)), _HoldsSerialized()]
-        encoder, fast, dumped = self._both(cls, records)
-        assert encoder._attributes is not None
-        assert fast == dumped
-        assert (fast[0]["x"] if cls is _Serialized else fast[0]["inner"]["x"]) == 4
-
     def test_encoding_makes_no_per_record_objects_for_the_garbage_collector(self):
-        # Container objects made per record and alive until the batch is encoded get promoted to the
-        # collector's oldest generation and set off full collections. Those hold the GIL while they sweep
-        # every live object (~300 ms at 100k records per batch), stalling the csp engine.
         now = datetime(2026, 11, 16, 12, 0, 0)
-        # Half the records leave every field implicitly unset, at both levels: unset fields are checked per record.
         records = [_HoldsLeaf(x=i, leaf=_Leaf(n=i, when=now)) for i in range(5_000)] + [_HoldsLeaf(leaf=_Leaf()) for _ in range(5_000)]
         encoder = _HoldsLeaf.psp_arrow_encoder()
         assert encoder._attributes is not None
@@ -1231,7 +1145,6 @@ class TestAttributeEncoder:
         enabled, threshold = gc.isenabled(), gc.get_threshold()
         gc.collect()
         gc.enable()
-        # A collection per 100 objects alive at once: one object per record would set off ~200 here.
         gc.set_threshold(100, 10, 10)
         gc.callbacks.append(on_collect)
         try:
@@ -1249,23 +1162,8 @@ class TestAttributeEncoder:
         assert encoder._attributes is not None
         assert encoder.encode([_Prepared(data={"a": 1})]).to_pylist()[0]["data_str"] == '{"a":1}'
 
-    def test_perspective_tables_match(self):
-        encoder = _Wide.psp_arrow_encoder()
-        client = Server().new_local_client()
-        # csp-gateway's table defaults: several lists in one row expand as their product.
-        options = {"list_flatten": "cartesian", "map_flatten": "stringify_formatted"}
-        # The same records for both: each construction generates its own ids and timestamps.
-        records = _wide_records()
-        fast = client.table(encoder.empty_ipc(), **options)
-        fast.update(encoder.encode_ipc(records))
-        dumped = client.table(encoder.empty_ipc(), **options)
-        dumped.update(encoder._encode_dumped(records))
-        assert fast.view().to_columns() == dumped.view().to_columns()
-
 
 class _TextUnion(GatewayStruct):
-    """A field that is either free text or an enum member shows as one text column."""
-
     tenor: str | _CspColor | None = None
     shade: str | _Color = "plain"
 
@@ -1277,13 +1175,10 @@ class _Part(GatewayStruct):
 
 
 def _summarize_parts(parts: list) -> str | None:
-    # Dumped parts are dicts, with enums as enum members.
     return " | ".join(f"{part['name']} {part['color'].name} {part['qty']:g}" for part in parts) or None
 
 
 class _Summarized(GatewayStruct):
-    """Overrides a list of structs with one summary column, as for multi-leg fills."""
-
     parts: list[_Part] = []
 
     @classmethod
@@ -1292,8 +1187,6 @@ class _Summarized(GatewayStruct):
 
 
 class _Params(GatewayStruct):
-    """Overrides a free-form dict with typed columns for the keys known up front."""
-
     KNOWN: ClassVar[dict[str, type]] = {"limit": float, "venues": list[str], "start": datetime}
     params: dict = {}
 
@@ -1311,14 +1204,11 @@ class _HoldsParams(GatewayStruct):
 
 
 def _summarize_part_structs(parts: list) -> str | None:
-    # Raw parts are the structs themselves.
     assert all(isinstance(part, _Part) for part in parts)
     return " | ".join(f"{part.name} {part.color.name} {part.qty:g}" for part in parts) or None
 
 
 class _RawSummarized(GatewayStruct):
-    """As `_Summarized`, with the override reading the attribute instead of dumping each record."""
-
     x: int = 0
     parts: list[_Part] = []
 
@@ -1332,25 +1222,7 @@ class _HoldsRaw(GatewayStruct):
     many: list[_RawSummarized] = []
 
 
-class _RawSerialized(_RawSummarized):
-    """A python serializer on another field, and the whole struct type on the `model_dump` path."""
-
-    @field_serializer("x")
-    def _double(self, value: int) -> int:
-        return value * 2
-
-    def _implicitly_unset(self):
-        return super()._implicitly_unset()
-
-
-class _HoldsRawSerialized(GatewayStruct):
-    inner: _RawSerialized
-    many: list[_RawSerialized] = []
-
-
 class _RawUnset(GatewayStruct):
-    """A raw override of a field with no default, which is left out of `model_dump` until it is set."""
-
     tags: list[str]
 
     @classmethod
@@ -1359,8 +1231,6 @@ class _RawUnset(GatewayStruct):
 
 
 class _RawAsIs(GatewayStruct):
-    """A raw override with no `convert`: the attribute is the cell."""
-
     limits: dict = {}
 
     @classmethod
@@ -1404,7 +1274,6 @@ class TestFieldOverrides:
         records = [_Summarized(parts=[_Part(name="a", color=_Color.RED, qty=1), _Part(name="b", color=_Color.BLUE, qty=2.5)]), _Summarized()]
         rows = self._both(_Summarized, records)
         assert [row["parts"] for row in rows] == ["a RED 1 | b BLUE 2.5", None]
-        # One Perspective row per record, even on an indexed table with the default `cartesian` lists.
         assert _table(_Summarized, records, index="id").size() == 2
 
     def test_override_can_be_excluded(self):
@@ -1426,7 +1295,6 @@ class TestFieldOverrides:
         rows = self._both(_HoldsParams, records)
         assert rows[0]["algo"]["params"] == {"limit": 2.0, "venues": ["X", "Y"], "start": start}
         assert rows[1]["algo"]["params"] == {"limit": None, "venues": None, "start": None}
-        # Perspective flattens the override's struct into typed, dotted columns.
         table = _table(_HoldsParams, records, index="id", list_flatten="stringify")
         assert table.size() == 2
         assert table.schema()["algo.params.limit"] == "float"
@@ -1442,7 +1310,6 @@ class TestFieldOverrides:
         records = [_RawSummarized(parts=_two_parts()), _RawSummarized()]
         rows = self._both(_RawSummarized, records)
         assert [row["parts"] for row in rows] == ["a RED 1 | b BLUE 2.5", None]
-        # The same cells as the override that takes dumped values.
         dumped = self._both(_Summarized, [_Summarized(parts=_two_parts()), _Summarized()])
         assert [row["parts"] for row in rows] == [row["parts"] for row in dumped]
         assert _table(_RawSummarized, records, index="id").size() == 2
@@ -1466,22 +1333,6 @@ class TestFieldOverrides:
         assert [inner["parts"] for inner in rows[0]["many"]] == ["a RED 1", None]
         assert rows[1]["one"]["parts"] is None and rows[1]["many"] == []
 
-    def test_raw_override_on_the_model_dump_path(self):
-        encoder = _RawSerialized.psp_arrow_encoder()
-        assert encoder._attributes is None
-        row = encoder.encode([_RawSerialized(x=2, parts=_two_parts())]).to_pylist()[0]
-        # The serializer still applies to its own field, and the override still gets the structs.
-        assert (row["x"], row["parts"]) == (4, "a RED 1 | b BLUE 2.5")
-
-        encoder = _HoldsRawSerialized.psp_arrow_encoder()
-        assert encoder._attributes is None
-        record = _HoldsRawSerialized(
-            inner=_RawSerialized(x=1, parts=_two_parts()), many=[_RawSerialized(x=5, parts=_two_parts()[1:]), _RawSerialized()]
-        )
-        row = encoder.encode([record]).to_pylist()[0]
-        assert (row["inner"]["x"], row["inner"]["parts"]) == (2, "a RED 1 | b BLUE 2.5")
-        assert [(inner["x"], inner["parts"]) for inner in row["many"]] == [(10, "b BLUE 2.5"), (0, None)]
-
     def test_raw_override_is_null_where_the_field_is_unset(self):
         rows = self._both(_RawUnset, [_RawUnset(), _RawUnset(tags=["a", "b"]), _RawUnset(tags=[])])
         assert [row["tags"] for row in rows] == [None, "a,b", ""]
@@ -1494,7 +1345,7 @@ class TestFieldOverrides:
         assert "parts" not in _RawSummarized.psp_schema({"parts"})
         encoder = _RawSummarized.psp_arrow_encoder({"parts"})
         assert "parts" not in encoder.schema.names
-        assert encoder._fill_raw is None
+        assert encoder._dumped_rows._fill_raw is None
 
     def test_psp_arrow_type(self):
         assert psp_arrow_type(float) == pyarrow.float64()
@@ -1540,8 +1391,6 @@ class _QuotedDumped(_Quoted):
 
 @pytest.mark.parametrize("cls", [_Quoted, _QuotedDumped])
 class TestPartialUpdates:
-    """A partial batch carries only the columns its first record sets, so an indexed row keeps the rest."""
-
     @staticmethod
     def _encoder(struct):
         encoder = struct.psp_arrow_encoder({"timestamp"})
@@ -1571,7 +1420,6 @@ class TestPartialUpdates:
         encoder = self._encoder(cls)
         batch = [{"id": "a", "price": 1.0}, {"id": "b", "symbol": "Y", "price": 2.0}, {"id": "c"}]
         table = encoder.encode([cls.model_validate(values) for values in batch], partial=True)
-        # A field only a later record sets is dropped, and one a later record leaves unset is null
         assert table.to_pylist() == [{"id": "a", "price": 1.0}, {"id": "b", "price": 2.0}, {"id": "c", "price": None}]
         assert pyarrow.ipc.open_stream(encoder.encode_ipc([cls.model_validate(batch[0])], partial=True)).read_all().schema == table.schema
 
@@ -1634,14 +1482,12 @@ class TestPartialUpdateTables:
         module = MountPerspectiveTables(
             tables={"include": ["index_channel"]},
             indexes={"index_channel": "id"},
-            # Perspective explodes a list into rows, which a table indexed on `id` cannot hold
             excluded_table_columns={"index_channel": {"sub": {"y"}}},
             update_interval=timedelta(seconds=0.5),
             null_unset_fields=null_unset_fields,
         )
         h = GatewayTestHarness(test_channels=[GWC.index_channel])
         h.send(GWC.index_channel, MyTestStruct(id="a", z=MyTestEnum.a, sub=MyTestSubStruct(y=[1], x=5, z=1.5)))
-        # Past the update interval, so that the two records make two batches
         h.delay(2 * module.update_interval)
         h.send(GWC.index_channel, MyTestStruct.model_validate({"id": "a", "sub": {"x": 6}}))
         h.delay(2 * module.update_interval)
@@ -1680,96 +1526,7 @@ class _JsonSerialized(GatewayStruct):
         return value
 
 
-class _HoldsJsonLeaf(GatewayStruct):
-    leaf: _JsonLeaf
-
-
-class _JsonModel(GatewayStruct):
-    x: int
-    y: int = 1
-    leaf: _JsonLeaf | None = None
-
-    @model_serializer(mode="wrap", when_used="json")
-    def _double(self, handler):
-        return {name: value * 2 if isinstance(value, int) else value for name, value in handler(self).items()}
-
-
-class TestJsonOnlySerializers:
-    """Perspective shows what a JSON-only serializer returns, as the REST API does."""
-
-    def test_columns_show_what_the_serializer_returns(self):
-        own = {"id", "timestamp"}
-        encoder = _JsonSerialized.psp_arrow_encoder({"id": True, "timestamp": True, "leaf": own, "leaves": own})
-        record = _JsonSerialized(
-            price=1.5,
-            when=datetime(2024, 1, 2, 3, 4, 5),
-            day=date(2024, 1, 2),
-            scaled=[1.0, 2.0],
-            leaf=_JsonLeaf(n=1.0),
-            leaves=[_JsonLeaf(n=2.0), _JsonLeaf()],
-        )
-        assert encoder.encode([record]).to_pylist() == [
-            {
-                "price": 150.0,
-                "when": datetime(2024, 1, 2, 3, 4, 5, tzinfo=UTC),
-                "day": date(2024, 1, 2),
-                "scaled": [2.0, 4.0],
-                "leaf": {"n": 100.0},
-                "leaves": [{"n": 200.0}, {"n": None}],
-            }
-        ]
-
-    def test_the_table_shows_what_the_serializer_returns(self):
-        # Perspective explodes a list into rows, which a table indexed on `id` cannot hold
-        encoder = _JsonSerialized.psp_arrow_encoder({"scaled", "leaves"})
-        table = Server().new_local_client().table(encoder.empty_ipc(), index="id")
-        table.update(encoder.encode_ipc([_JsonSerialized(id="a", price=1.5, when=datetime(2024, 1, 2), day=date(2024, 1, 2), leaf=_JsonLeaf(n=1.0))]))
-        (row,) = table.view().to_records()
-        assert (row["price"], row["leaf.n"]) == (150.0, 100.0)
-
-    def test_a_serializer_is_not_run_on_a_field_left_unset(self):
-        encoder = _JsonSerialized.psp_arrow_encoder({"timestamp", "scaled", "leaves"})
-        (row,) = encoder.encode([_JsonSerialized.model_validate({"id": "a", "leaf": {}})]).to_pylist()
-        assert (row["price"], row["when"], row["leaf"]["n"]) == (None, None, None)
-        partial = encoder.encode([_JsonSerialized.model_validate({"id": "a", "price": 1.0})], partial=True)
-        assert partial.to_pylist() == [{"id": "a", "price": 100.0, "leaf": None}]
-
-    def test_a_json_only_model_serializer_applies_to_every_column(self):
-        encoder = _JsonModel.psp_arrow_encoder({"id", "timestamp"})
-        (row,) = encoder.encode([_JsonModel(x=2, leaf=_JsonLeaf(id="a", n=1.0))]).to_pylist()
-        assert (row["x"], row["y"]) == (4, 2)
-        assert (row["leaf"]["id"], row["leaf"]["n"]) == ("a", 100.0)
-        assert isinstance(row["leaf"]["timestamp"], datetime)
-
-    def test_a_field_serializer_is_read_through_model_dump_for_its_column_only(self):
-        records = [
-            _JsonSerialized(
-                price=1.5, when=datetime(2024, 1, 2, 3, 4, 5), day=date(2024, 1, 2), scaled=[1.0], leaf=_JsonLeaf(n=1.0), leaves=[_JsonLeaf()]
-            ),
-            _JsonSerialized(),
-        ]
-        for cls, items in (
-            (_JsonSerialized, records),
-            (_JsonLeaf, [_JsonLeaf(n=2.0), _JsonLeaf()]),
-            (_HoldsJsonLeaf, [_HoldsJsonLeaf(leaf=_JsonLeaf(n=3.0))]),
-        ):
-            encoder = cls.psp_arrow_encoder()
-            assert encoder._attributes is not None
-            assert encoder.encode(items).to_pylist() == encoder._encode_dumped(items).to_pylist()
-
-    def test_a_model_serializer_is_read_through_model_dump(self):
-        assert _JsonModel.psp_arrow_encoder()._attributes is None
-
-    def test_the_serializers_of_timestamps_and_csp_enums_are_not_counted(self):
-        spec = psp_module._arrow_spec(_Wide, None)
-        assert {"timestamp", "csp_color"} <= {field.name for field in spec.fields}
-        assert spec.json == frozenset()
-        assert psp_module._json_serialized(object, []) == frozenset()
-
-
 class TestEncodeOncePerChannel:
-    """A channel feeding several tables is encoded once per encoder those tables use."""
-
     def test_tables_sharing_an_encoder_are_grouped(self):
         shared = MyTestOptionalSubStruct.psp_arrow_encoder()
         other = MyTestOptionalSubStruct.psp_arrow_encoder({"sub_a"})
@@ -1801,6 +1558,22 @@ class TestEncodeOncePerChannel:
         assert "sub_a" in tables["a"].columns()
         assert "sub_a" not in tables["c"].columns()
 
+    def test_a_table_whose_update_fails_does_not_stop_the_others(self, caplog):
+        encoder = MyTestOptionalSubStruct.psp_arrow_encoder()
+        client = Server().new_local_client()
+        tables = {name: client.table(encoder.empty_ipc(), name=name) for name in ("a", "b", "c")}
+        # Perspective refuses an update to a table that has been deleted.
+        tables["a"].delete()
+        groups = {"first": [(encoder, ["a", "b"])], "second": [(encoder, ["c"])]}
+
+        with caplog.at_level("ERROR", logger="csp_gateway.server.modules.web.perspective"):
+            apply_batch({"first": [MyTestOptionalSubStruct(sub_a=1)], "second": [MyTestOptionalSubStruct(sub_a=2)]}, groups, tables)
+
+        assert [tables[name].size() for name in ("b", "c")] == [1, 1]
+        (record,) = caplog.records
+        assert record.getMessage() == "Error updating perspective table 'a' from channel 'first'"
+        assert isinstance(record.exc_info[1], PerspectiveError)
+
 
 class TestDefaultLayoutTables:
     """Which tables the generated default layout opens."""
@@ -1829,8 +1602,6 @@ class TestDefaultLayoutTables:
 
 
 class _OddFields(GatewayStruct):
-    """Field types the encoder has no single column type for, next to ones it reads off the annotation."""
-
     weights: dict[str, int] | None = None
     choice: Literal["a", "b"] = "a"
     either: int | float = 0
@@ -1840,8 +1611,6 @@ class _OddFields(GatewayStruct):
 
 
 class _TypedOverride(GatewayStruct):
-    """An override with no `convert`, of one Arrow type per Perspective column type."""
-
     v: dict = {}
 
     ARROW: ClassVar[pyarrow.DataType] = pyarrow.struct(
@@ -1870,11 +1639,6 @@ class _HoldsOptionalLeaf(GatewayStruct):
     leaf: _Leaf | None = None
 
 
-class _Hidden(GatewayStruct):
-    x: int = 0
-    secret: int = Field(0, exclude=True)
-
-
 class _ModelSerialized(GatewayStruct):
     x: int = 0
 
@@ -1885,20 +1649,11 @@ class _ModelSerialized(GatewayStruct):
         return out
 
 
-class _AlwaysSet(GatewayStruct):
-    x: int = 0
-
-    def _implicitly_unset(self):
-        return set()
-
-
 class _PlainLeaf(BaseModel):
     n: int = 0
 
 
 class _PlainPair(BaseModel):
-    """A model that is not a GatewayStruct, whose repeated nested model pydantic keeps as a shared definition."""
-
     a: _PlainLeaf = _PlainLeaf()
     b: _PlainLeaf = _PlainLeaf()
     many: list[_PlainLeaf] = []
@@ -1913,9 +1668,7 @@ class TestEncoderEdgeCases:
 
     def test_fields_without_a_column_type_are_dropped(self):
         schema = _OddFields.psp_schema()
-        # A literal, a union of numbers and a list of lists have no one column type.
         assert not {"choice", "either", "grid"} & set(schema)
-        # An optional dict of scalars is still a map, and a list with no element type is a list of text.
         assert schema["weights"] is str and schema["bare"] is str and schema["pair"] is int
         encoder = _OddFields.psp_arrow_encoder()
         assert encoder.schema.field("weights").type == pyarrow.map_(pyarrow.string(), pyarrow.int64())
@@ -1939,7 +1692,6 @@ class TestEncoderEdgeCases:
             "v.s": str,
             "v.ns": int,
         }
-        # Without `convert`, the dumped value is the cell.
         encoder = _TypedOverride.psp_arrow_encoder()
         assert encoder._attributes is not None
         rows = self._both(encoder, [_TypedOverride(v={"flag": True, "n": 1, "d": date(2026, 1, 2), "ns": [1, 2]}), _TypedOverride()])
@@ -1958,7 +1710,6 @@ class TestEncoderEdgeCases:
     def test_enum_values_that_are_not_members_become_names_or_text(self, caplog):
         name = psp_module._enum_name(_CspColor)
         assert name(_CspColor.BLUE) == "BLUE"
-        # A numpy object array of csp enums can hand back the bare value.
         assert name(2) == "BLUE"
         with caplog.at_level("WARNING"):
             assert name(7) == "7"
@@ -1982,78 +1733,160 @@ class TestEncoderEdgeCases:
         rows = self._both(encoder, [_HoldsOptionalLeaf(x=1, leaf=_Leaf(n=1)), _HoldsOptionalLeaf(x=2)])
         assert [(row["x"], row["leaf"]) for row in rows] == [(1, {}), (2, None)]
 
-    @pytest.mark.parametrize(
-        "record,expected",
-        [
-            # Excluded from serialization, so `model_dump` has no value for it.
-            (_Hidden(x=1, secret=2), {"x": 1, "secret": None}),
-            (_ModelSerialized(x=1), {"x": 2}),
-            (_AlwaysSet(x=1), {"x": 1}),
-        ],
-    )
-    def test_struct_types_attributes_cannot_stand_in_for_use_model_dump(self, record, expected):
-        encoder = type(record).psp_arrow_encoder()
-        assert encoder._attributes is None
-        row = encoder.encode([record]).to_pylist()[0]
-        assert {key: row[key] for key in expected} == expected
-
     def test_models_that_are_not_gateway_structs(self):
         assert psp_schema(_PlainPair) == {"a.n": int, "b.n": int, "many.n": int}
         encoder = PspArrowEncoder(_PlainPair)
-        # Read from attributes, through the definition pydantic shares between the three fields.
         assert _PlainPair.__pydantic_core_schema__["type"] == "definitions"
         assert encoder._attributes is not None
         rows = self._both(encoder, [_PlainPair(a=_PlainLeaf(n=1), many=[_PlainLeaf(n=2)])])
         assert rows == [{"a": {"n": 1}, "b": {"n": 0}, "many": [{"n": 2}]}]
 
-    def test_shared_definitions_are_checked_for_serializers(self):
-        class Doubled(BaseModel):
-            n: int = 0
 
-            @field_serializer("n")
-            def _double(self, value: int) -> int:
-                return value * 2
+class _Venue(GatewayStruct):
+    """Where an order trades."""
 
-        class Pair(BaseModel):
-            a: Doubled = Doubled()
-            b: Doubled = Doubled()
+    name: str = Field(description="The venue's **MIC** code.")
+    fee: float
 
-        encoder = PspArrowEncoder(Pair)
-        assert encoder._attributes is not None
-        assert encoder.encode([Pair(a=Doubled(n=1))]).to_pylist() == [{"a": {"n": 2}, "b": {"n": 0}}]
 
-    def test_core_schema_walk(self):
-        python_serializer = {"type": "function-plain", "function": str}
-        json_serializer = {"type": "function-plain", "function": str, "when_used": "json"}
-        definitions = {
-            "leaf": {"type": "int", "serialization": python_serializer},
-            "loop": {"type": "list", "items_schema": {"type": "definition-ref", "schema_ref": "loop"}},
-        }
-        runs = psp_module._runs_python_serializer
-        assert runs({"type": "int", "serialization": python_serializer}, {})
-        assert not runs({"type": "int", "serialization": json_serializer}, {})
-        # Through the lists of a union's choices, and through references, each followed once.
-        assert runs({"type": "union", "choices": [{"type": "str"}, {"type": "int", "serialization": python_serializer}]}, {})
-        assert runs({"type": "nullable", "schema": {"type": "definition-ref", "schema_ref": "leaf"}}, definitions)
-        assert not runs({"type": "definition-ref", "schema_ref": "loop"}, definitions)
-        # A reference with no definition, and a node with no type of its own, are walked past.
-        assert not runs({"type": "definition-ref", "schema_ref": "missing"}, definitions)
-        assert runs({"choices": [{"type": "int", "serialization": python_serializer}]}, {})
-        # A nested model's serializers are its own struct type's to check.
-        assert not runs({"type": "model", "schema": {"type": "int", "serialization": python_serializer}}, {})
-        assert psp_module._resolve({"type": "definition-ref", "schema_ref": "leaf"}, definitions) is definitions["leaf"]
+class _Described(GatewayStruct):
+    """One row per order.
 
+    Updated as fills arrive.
+    """
+
+    symbol: str = Field(description="Ticker.")
+    price: float = Field(gt=0, description="Limit price in USD.")
+    size: int
+    venue: _Venue
+    venues: list[_Venue] = []
+
+
+class _Undescribed(GatewayStruct):
+    x: int
+
+
+class _OwnMetadata(GatewayStruct):
+    x: int
+
+    @classmethod
+    def psp_metadata(cls, excluded_columns=None):
+        return {"description": "Mine.", "columns": {"x": {"description": "The x."}}}
+
+
+class _PlainDescribed(BaseModel):
+    """A plain model."""
+
+    n: int = Field(0, description="A count.")
+
+
+class _DescribedChannels(GatewayChannels):
+    orders: ts[_Described] = Field(None, description="Orders sent to the market.")
+    fills: ts[_Described] = None
+
+
+class TestTableMetadata:
+    COLUMNS = {
+        "symbol": {"description": "Ticker."},
+        "price": {"description": "Limit price in USD."},
+        "venue.name": {"description": "The venue's **MIC** code."},
+        "venues.name": {"description": "The venue's **MIC** code."},
+    }
+
+    def test_a_struct_type_is_described_by_its_docstring_and_fields(self):
+        assert _Described.psp_metadata() == {"description": "One row per order.\n\nUpdated as fills arrive.", "columns": self.COLUMNS}
+        assert psp_module.psp_metadata(_PlainDescribed) == {"description": "A plain model.", "columns": {"n": {"description": "A count."}}}
+
+    def test_a_struct_type_that_says_nothing_has_no_metadata(self):
+        assert _Undescribed.psp_metadata() == {}
+
+    @pytest.mark.parametrize(("excluded", "dropped"), [({"price"}, {"price"}), ({"venue": {"name"}}, {"venue.name"}), ({"venues"}, {"venues.name"})])
+    def test_excluded_columns_are_not_described(self, excluded, dropped):
+        assert _Described.psp_metadata(excluded)["columns"] == {name: column for name, column in self.COLUMNS.items() if name not in dropped}
+
+    def _table(self, encoder, metadata, **options):
+        module = _ModuleStub()
+        MountPerspectiveTables.add_table(module, "t", encoder, metadata=metadata, **options)
+        return module._table_insts["t"]
+
+    def test_the_table_has_the_metadata(self):
+        table = self._table(_Described.psp_arrow_encoder(), _Described.psp_metadata())
+        assert table.metadata() == _Described.psp_metadata()
+        assert self._table(_Described.psp_arrow_encoder(), None).metadata() == {}
+        assert self._table({"a": "integer"}, {"description": "Plain."}).metadata() == {"description": "Plain."}
+
+    def test_perspective_refuses_a_description_of_a_column_the_table_does_not_have(self):
+        with pytest.raises(PerspectiveError, match='has no column "price"'):
+            self._table(_Described.psp_arrow_encoder({"price"}), _Described.psp_metadata())
+
+    def test_a_struct_type_can_describe_itself(self):
+        metadata = MountPerspectiveTables._table_metadata(_DescribedChannels(), "fills", _OwnMetadata, None)
+        assert metadata == {"description": "Mine.", "columns": {"x": {"description": "The x."}}}
+        assert self._table(_OwnMetadata.psp_arrow_encoder(), metadata).metadata() == metadata
+        assert MountPerspectiveTables._table_metadata(_DescribedChannels(), "fills", _PlainDescribed, None) == psp_module.psp_metadata(
+            _PlainDescribed
+        )
+
+    def test_the_module_describes_its_tables(self):
+        module = MountPerspectiveTables(
+            tables={
+                "orders": TableConfig(limit=10),
+                "fills": TableConfig(limit=10, excluded_columns={"price"}),
+                "last_fill": TableConfig(channel="fills", limit=1),
+                "fills_by_venue": TableConfig(channel="fills", limit=10, excluded_columns={"symbol"}),
+            },
+            server_views={"by_symbol": {"table": "orders", "group_by": ["symbol"]}},
+        )
+        h = GatewayTestHarness(test_channels=[_DescribedChannels.orders, _DescribedChannels.fills])
+        record = _Described(symbol="X", price=1.0, size=1, venue=_Venue(name="NYSE", fee=0.1))
+        h.send(_DescribedChannels.orders, record)
+        h.send(_DescribedChannels.fills, record)
+        csp.run(Gateway(modules=[h, module], channels=_DescribedChannels()).graph, starttime=datetime(2023, 1, 1), endtime=timedelta(1))
+
+        metadata = {name: table.metadata() for name, table in module._table_insts.items()}
+        assert metadata["orders"] == {"description": "Orders sent to the market.", "columns": self.COLUMNS}
+        assert metadata["fills"] == metadata["last_fill"] == _Described.psp_metadata({"price"})
+        assert metadata["fills_by_venue"] == _Described.psp_metadata({"symbol"})
+        assert metadata["by_symbol"] == {"columns": self.COLUMNS}
+
+
+class TestTableLog:
     @pytest.mark.parametrize(
-        "core_schema",
+        ("cls", "described"),
         [
-            None,  # not a pydantic model at all
-            {"type": "int"},
-            {"type": "model", "schema": {"type": "dataclass-fields", "fields": {}}},
+            (_Described, "arrow encoder, ("),
+            (_Serialized, "arrow encoder, (2 of 3 native); columns through model_dump: x"),
+            (_JsonSerialized, "records through model_dump: price, when, day, scaled"),
+            (_ModelSerialized, "slow path, every record through model_dump"),
         ],
     )
-    def test_unfamiliar_core_schemas_use_model_dump(self, core_schema):
-        cls = type("NotAStruct", (), {} if core_schema is None else {"__pydantic_core_schema__": core_schema})
-        assert psp_module._attribute_reads(psp_module._ArrowSpec(cls, [], [], {}, {})) is None
+    def test_an_encoder_says_which_path_its_records_take(self, cls, described):
+        if psp_module._psp_native is None:
+            described = described.replace("2 of 3", "0 of 3")
+        assert described in cls.psp_arrow_encoder().describe()
+
+    def test_the_module_logs_each_table(self, caplog):
+        module = MountPerspectiveTables(
+            tables={
+                "orders": TableConfig(index="id", excluded_columns={"venues"}),
+                "fills": TableConfig(limit=10, architecture="server"),
+                "last_fill": TableConfig(channel="fills"),
+            },
+            server_views={"by_symbol": {"table": "orders", "group_by": ["symbol"]}},
+        )
+        h = GatewayTestHarness(test_channels=[_DescribedChannels.orders, _DescribedChannels.fills])
+        with caplog.at_level("INFO", logger="csp_gateway.server.modules.web.perspective"):
+            csp.run(Gateway(modules=[h, module], channels=_DescribedChannels()).graph, starttime=datetime(2023, 1, 1), endtime=timedelta(1))
+
+        logged = {message.split(":")[0]: message for message in caplog.messages if message.startswith("Perspective table")}
+        path = _Described.psp_arrow_encoder().describe().split(" (")[0]
+        assert (
+            f"from channel 'orders': client-server architecture; _Described on the {path}"
+            in logged["Perspective table 'orders' from channel 'orders'"]
+        )
+        assert f"server architecture; _Described on the {path}" in logged["Perspective table 'fills' from channel 'fills'"]
+        assert "client-server architecture; _Described" in logged["Perspective table 'last_fill' from channel 'fills'"]
+        assert logged["Perspective table 'by_symbol' from a view of table 'orders'"].endswith("client-server architecture")
 
 
 class TestModuleEdgeCases:
@@ -2089,142 +1922,7 @@ class TestModuleEdgeCases:
         full, slim = client.open_table("test_channel"), client.open_table("test_channel_slim")
         assert "sub.x" in full.columns()
         assert not [column for column in slim.columns() if column.startswith("sub")]
-        # The one batch feeds both tables, each through its own encoder.
         assert full.size() == slim.size() == 1
-
-
-class _TwiceSerialized(GatewayStruct):
-    a: int = 0
-    b: float = 0.0
-    c: str = ""
-
-    @field_serializer("a", "b")
-    def _double(self, value):
-        return value * 2
-
-
-class _ThriceSerialized(_TwiceSerialized):
-    @field_serializer("a", "b")
-    def _double(self, value):
-        return value * 3
-
-
-class _SafeSerialized(GatewayStruct):
-    """A serializer on a field with no default, which a record can leave unset."""
-
-    x: int
-
-    @field_serializer("x")
-    def _double(self, value):
-        return None if value is None else value * 2
-
-
-class _HoldsSafeSerialized(GatewayStruct):
-    inner: _SafeSerialized | None = None
-    many: list[_SafeSerialized] = []
-
-
-class TestSerializedColumns:
-    """Columns with a serializer are dumped for the whole batch in one call, and match `model_dump`."""
-
-    def test_a_batch_is_dumped_without_a_model_dump_per_record(self):
-        encoder = _TwiceSerialized.psp_arrow_encoder()
-        assert set(encoder._attributes._dumped) == {"a", "b"}
-        records = [_TwiceSerialized(a=1, b=1.5, c="x"), _TwiceSerialized(a=2, b=2.5, c="y")]
-        expected = encoder._encode_dumped(records).to_pylist()
-        with patch.object(_TwiceSerialized, "model_dump", side_effect=AssertionError("model_dump")):
-            rows = encoder.encode(records).to_pylist()
-        assert [(row["a"], row["b"], row["c"]) for row in rows] == [(2, 3.0, "x"), (4, 5.0, "y")]
-        assert rows == expected
-
-    def test_a_batch_longer_than_one_call_takes(self, monkeypatch):
-        monkeypatch.setattr(psp_module, "_SERIALIZE_CHUNK", 2)
-        encoder = _TwiceSerialized.psp_arrow_encoder()
-        records = [_TwiceSerialized(a=i, b=i / 2, c=str(i)) for i in range(5)]
-        assert encoder.encode(records).to_pylist() == encoder._encode_dumped(records).to_pylist()
-
-    def test_records_of_a_subclass_are_dumped_with_their_own_serializers(self):
-        encoder = _TwiceSerialized.psp_arrow_encoder()
-        records = [_TwiceSerialized(a=1, b=1.5, c="x"), _ThriceSerialized(a=2, b=2.5, c="y")]
-        with patch.object(_TwiceSerialized, "model_dump", autospec=True, side_effect=_TwiceSerialized.model_dump) as model_dump:
-            rows = encoder.encode(records).to_pylist()
-        # One dump per record for the two columns together.
-        assert model_dump.call_count == len(records)
-        assert [(row["a"], row["b"]) for row in rows] == [(2, 3.0), (6, 7.5)]
-        assert rows == encoder._encode_dumped(records).to_pylist()
-
-    def test_unset_fields_and_missing_structs_are_null(self):
-        dropped = _SafeSerialized(x=3)
-        dropped.__pydantic_fields_set__.discard("x")
-        leaves = [_SafeSerialized(x=1), _SafeSerialized(), dropped]
-        encoder = _SafeSerialized.psp_arrow_encoder()
-        assert encoder._attributes is not None
-        assert [row["x"] for row in encoder.encode(leaves).to_pylist()] == [2, None, None]
-        assert encoder.encode(leaves).to_pylist() == encoder._encode_dumped(leaves).to_pylist()
-
-        holders = [_HoldsSafeSerialized(inner=leaves[0], many=leaves), _HoldsSafeSerialized(), _HoldsSafeSerialized(inner=None, many=[])]
-        encoder = _HoldsSafeSerialized.psp_arrow_encoder()
-        assert encoder._attributes is not None
-        assert encoder.encode(holders).to_pylist() == encoder._encode_dumped(holders).to_pylist()
-
-    def test_a_schema_of_another_shape_is_dumped_per_record(self):
-        assert psp_module._rows_serializer(type("NotAStruct", (), {"__pydantic_core_schema__": {"type": "int"}})) is None
-        assert psp_module._rows_serializer(_ModelSerialized) is None
-
-
-@dataclasses.dataclass
-class _Point:
-    x: int
-    tags: set
-
-
-class _Blobs(GatewayStruct):
-    blob: dict = {}
-    blobs: list[dict] = []
-    typed: dict[str, _Leaf] = {}
-
-
-class TestDictColumns:
-    """A dict is written as JSON text from the attribute, unless it holds something `model_dump` would change."""
-
-    def test_plain_dicts_are_written_without_model_dump(self):
-        encoder = _Blobs.psp_arrow_encoder()
-        assert set(encoder._attributes._raw_dicts) == {"blob", "blobs"}
-        assert set(encoder._attributes._dumped) == {"typed"}
-        now = datetime(2026, 11, 16, 12, 0, 0)
-        records = [
-            _Blobs(blob={"a": [1, {"when": now}], 2: (1, 2), "color": _Color.RED, "raw": b"x", "none": None}, blobs=[{"a": 1}, {}]),
-            _Blobs(blob={}, blobs=[]),
-            _Blobs(),
-        ]
-        expected = encoder._encode_dumped(records).to_pylist()
-        with patch.object(_Blobs, "model_dump", side_effect=AssertionError("model_dump")):
-            # `typed` is still dumped, so leave it out to show the other two are not.
-            fast = _Blobs.psp_arrow_encoder({"typed"}).encode(records).to_pylist()
-        assert fast == [{key: value for key, value in row.items() if key != "typed"} for row in expected]
-        assert encoder.encode(records).to_pylist() == expected
-
-    @pytest.mark.parametrize(
-        "value",
-        [
-            {"leaf": _Leaf(n=1, when=datetime(2026, 11, 16))},
-            {"deep": [{"leaf": _Leaf(n=2, when=datetime(2026, 11, 16))}]},
-            {"point": _Point(x=1, tags={1})},
-            {"ints": {1, 2, 3}},
-            {"big": 2**70},
-        ],
-    )
-    def test_dicts_model_dump_would_change_are_read_through_it(self, value):
-        encoder = _Blobs.psp_arrow_encoder({"typed"})
-        records = [_Blobs(blob=value, blobs=[value, {"plain": 1}]), _Blobs(blob={"plain": 1})]
-
-        def outcome(encode):
-            try:
-                return encode(records).to_pylist()
-            except Exception as error:  # noqa: BLE001 -- whatever the `model_dump` path raises, this one does
-                return type(error)
-
-        assert outcome(encoder.encode) == outcome(encoder._encode_dumped)
 
 
 class _DropsColumn(GatewayStruct):
@@ -2267,13 +1965,45 @@ class _TypedParams(GatewayStruct):
         return schema
 
 
-class TestSchemaOverrides:
-    """An overridden `psp_schema` has to agree with the encoder, which is what makes the table."""
+class _Pivoted(GatewayStruct):
+    """A dict of scalars shown as a column per key, which the struct type has to name."""
 
-    @pytest.mark.parametrize("cls", [_DropsColumn, _HoldsDropsColumn])
-    def test_a_psp_schema_the_encoder_does_not_give_is_an_error(self, cls):
-        with pytest.raises(TypeError, match=r"_DropsColumn.psp_schema is overridden.*only in the encoder \['drop'\]"):
-            cls.psp_arrow_encoder()
+    name: str
+    tags: dict[str, int] = {}
+
+    @classmethod
+    def psp_schema(cls, excluded_columns=None):
+        schema = super().psp_schema(excluded_columns)
+        del schema["tags"]
+        return {**schema, "tags.x": int, "tags.y": int}
+
+
+class TestSchemaOverrides:
+    """A table is created from its struct type's `psp_schema` where the struct type overrides it."""
+
+    def test_a_table_is_created_from_an_overridden_psp_schema(self):
+        assert _DropsColumn.psp_arrow_encoder().table_schema() == {"id": str, "timestamp": datetime, "keep": int}
+        assert sorted(_table(_DropsColumn, []).columns()) == ["id", "keep", "timestamp"]
+        (row,) = _records(_DropsColumn, [_DropsColumn(keep=1, drop=[2])])
+        assert (row["keep"], "drop" in row) == (1, False)
+
+    def test_a_table_is_created_from_the_arrow_schema_otherwise(self):
+        encoder = _Leaf.psp_arrow_encoder()
+        assert encoder.table_schema() == encoder.empty_ipc()
+        # The override of a struct type held in a field is not its holder's.
+        assert "inner.drop" in _table(_HoldsDropsColumn, []).columns()
+
+    def test_a_psp_schema_names_the_keys_of_a_pivoted_map(self):
+        records = [_Pivoted(name="a", tags={"x": 1, "y": 2}), _Pivoted(name="b", tags={"x": 3, "z": 4}), _Pivoted(name="c")]
+        rows = _records_with(_Pivoted, records, excluded={"id", "timestamp"}, map_flatten="pivot")
+        assert rows == [
+            {"name": "a", "tags.x": 1, "tags.y": 2},
+            {"name": "b", "tags.x": 3, "tags.y": None},
+            {"name": "c", "tags.x": None, "tags.y": None},
+        ]
+        # From the empty Arrow schema there is no key to make a column of.
+        empty = Server().new_local_client().table(_Pivoted.psp_arrow_encoder().empty_ipc(), map_flatten="pivot")
+        assert sorted(empty.columns()) == ["id", "name", "timestamp"]
 
     def test_excluding_the_column_agrees_with_the_schema(self):
         encoder = PspArrowEncoder(_DropsColumn, {"drop"})

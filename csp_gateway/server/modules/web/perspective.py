@@ -1,4 +1,3 @@
-import warnings
 from collections import OrderedDict
 from collections.abc import Container, Iterable
 from datetime import timedelta
@@ -28,7 +27,7 @@ from csp_gateway.server import ChannelSelection, GatewayChannels, GatewayModule
 from csp_gateway.server.web import GatewayWebApp, get_default_responses
 from csp_gateway.server.web.authorization import ALL_CHANNELS, authorize
 from csp_gateway.utils import PickleableQueue, get_args, get_origin, get_thread
-from csp_gateway.utils.struct.psp import PspArrowEncoder
+from csp_gateway.utils.struct.psp import PspArrowEncoder, psp_metadata
 
 if TYPE_CHECKING:
     from csp_gateway.server.web.spaday_ui import GatewayUI
@@ -47,7 +46,6 @@ _MAX_SHARED_LAYOUT_BYTES = 1024 * 1024
 _MAX_SHARED_LAYOUTS = 1000
 
 
-#: Channel name -> the tables it feeds, grouped by the encoder they share.
 ChannelGroups = dict[str, list[tuple[PspArrowEncoder, list[str]]]]
 
 
@@ -61,12 +59,16 @@ def apply_batch(batch: dict[str, list], channel_groups: ChannelGroups, table_ins
     """Encode each channel's batch once per encoder, and update every table that encoder feeds.
 
     An encoder feeding one of the `partial` tables leaves out the columns the batch's first record leaves unset.
+    A table whose update fails is logged and passed over, so the other tables still get the batch.
     """
     for channel, items in batch.items():
         for encoder, table_names in channel_groups[channel]:
             payload = encoder.encode_ipc(items, any(table_name in partial for table_name in table_names))
             for table_name in table_names:
-                table_insts[table_name].update(payload)
+                try:
+                    table_insts[table_name].update(payload)
+                except Exception:
+                    log.exception(f"Error updating perspective table {table_name!r} from channel {channel!r}")
 
 
 def pull_data_thread(queue: PickleableQueue, channel_groups: ChannelGroups, table_insts: dict[str, Table], partial: Container[str] = ()):
@@ -84,7 +86,6 @@ ExcludedColumns = TypeAliasType("ExcludedColumns", "set[str] | dict[str, bool | 
 ListFlatten = Literal["cartesian", "zip", "stringify", "stringify_formatted"]
 MapFlatten = Literal["pivot", "stringify", "stringify_formatted"]
 
-#: A base `table` name plus a Perspective view config, which `perspective.validate` checks.
 ViewConfig = dict[str, Any]
 
 
@@ -94,7 +95,9 @@ class TableConfig(BaseModel):
     channel: str | None = Field(None, description="The source channel name. Defaults to the table name if omitted.")
     limit: int | None = Field(None, description="Row limit for this table.")
     index: str | list[str] | None = Field(None, description="Index field for this table, or a list of fields for a composite index.")
-    architecture: Literal["server", "client-server"] = Field("client-server", description="Perspective data architecture for this table.")
+    architecture: Literal["server", "client-server"] | None = Field(
+        None, description="Perspective data architecture for this table. Defaults to its `architectures` entry, then `default_architecture`."
+    )
     excluded_columns: ExcludedColumns | None = Field(None, description="Columns to exclude from the schema.")
     list_flatten: ListFlatten = Field(
         "cartesian",
@@ -115,22 +118,17 @@ def migrate_perspective_layout(layout: str) -> str:
 
     Delegates to spaday-perspective's `migrate_layout`, which runs Perspective's own migration, keeps
     the keys spaday adds, and treats a current-shape layout without a `version` as written by the
-    installed release. Its warnings, about information it dropped or approximated, are logged.
-    Anything unparseable, or that Perspective cannot migrate, is returned untouched so this is safe
-    to apply to every configured layout on every startup.
+    installed release. Its warnings, about information it dropped or approximated, are Python
+    warnings and are left as they are. Anything unparseable, or that Perspective cannot migrate, is
+    returned untouched so this is safe to apply to every configured layout on every startup.
     """
     from spaday_perspective import migrate_layout
 
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        try:
-            migrated = migrate_layout(layout)
-        except (PerspectiveError, TypeError, ValueError) as exc:
-            log.warning(f"Could not migrate a Perspective layout, leaving it as is: {exc}")
-            return layout
-    for warning in caught:
-        log.warning(f"Perspective layout migration: {warning.message}")
-    return migrated
+    try:
+        return migrate_layout(layout)
+    except (PerspectiveError, TypeError, ValueError) as exc:
+        log.warning(f"Could not migrate a Perspective layout, leaving it as is: {exc}")
+        return layout
 
 
 def _is_channel_selection_input(v) -> bool:
@@ -286,7 +284,6 @@ class MountPerspectiveTables(GatewayModule):
     _shared_layouts: OrderedDict[str, dict] = PrivateAttr(default_factory=OrderedDict)
     _encoders: dict[str, PspArrowEncoder] = PrivateAttr(default_factory=dict)
     _channel_groups: ChannelGroups = PrivateAttr(default_factory=dict)
-    #: The indexed tables whose rows keep what an update leaves unset: all of them, unless `null_unset_fields`.
     _partial_tables: set[str] = PrivateAttr(default_factory=set)
     _table_insts: dict[str, Table] = PrivateAttr(default={})
 
@@ -317,7 +314,6 @@ class MountPerspectiveTables(GatewayModule):
         config = self.tables.get(table_name)
         limit = config.limit if config and config.limit is not None else self.limits.get(table_name)
         index = config.index if config and config.index is not None else self.indexes.get(table_name)
-        # An index the table lists as None opts it out of `default_index`.
         if index is None and limit is None and table_name not in self.indexes:
             index = self.default_index
         if index is None and limit is None:
@@ -346,6 +342,28 @@ class MountPerspectiveTables(GatewayModule):
             ts_type = edge.tstype.typ
         return get_args(ts_type)[0] if get_origin(ts_type) is list else ts_type
 
+    @staticmethod
+    def _table_metadata(channels: GatewayChannels, channel: str, row_type: type, excluded_columns: Any) -> dict[str, Any]:
+        """What Perspective is told of a channel's table: its struct type's `psp_metadata`.
+
+        A channel declared with ``Field(description=...)`` is described by that, as two channels can
+        carry one struct type.
+        """
+        make = getattr(row_type, "psp_metadata", None)
+        metadata = dict(make(excluded_columns) if make is not None else psp_metadata(row_type, excluded_columns))
+        field = type(channels).model_fields.get(channel)
+        if field is not None and field.description:
+            metadata["description"] = field.description
+        return metadata
+
+    def _log_table(self, table_name: str, source: str, encoder: PspArrowEncoder | None = None) -> None:
+        """Log a table's architecture and, for one fed by an encoder, the path its records take."""
+        config = self._get_effective_config(table_name)
+        line = f"Perspective table {table_name!r} from {source}: {config.architecture} architecture"
+        if encoder is not None:
+            line += f"; {encoder.cls.__name__} on the {encoder.describe()}"
+        log.info(line)
+
     def _push_channel(self, channels: GatewayChannels, channel: str) -> None:
         """Wire a channel (flattened into one stream if it is a dict basket) to the tables it feeds."""
         edge = channels.get_channel(channel)
@@ -367,7 +385,6 @@ class MountPerspectiveTables(GatewayModule):
         groups.append((encoder, [table_name]))
 
     def _connect_all_tables(self, channels: GatewayChannels) -> None:
-        # Cleared rather than replaced: the update thread holds this mapping, and a reconnect re-registers every table.
         self._channel_groups.clear()
         self._partial_tables.clear()
         # Determine primary channels from channel_selection + server_views + tables entries without explicit channel
@@ -380,9 +397,19 @@ class MountPerspectiveTables(GatewayModule):
         # Register primary tables (table_name == channel_name)
         for field in selected_channels:
             config = self._get_effective_config(field)
-            encoder = _encoder_for(self._row_type(channels, field), config.excluded_columns)
-            self.add_table(field, encoder, limit=config.limit, index=config.index, list_flatten=config.list_flatten, map_flatten=config.map_flatten)
+            row_type = self._row_type(channels, field)
+            encoder = _encoder_for(row_type, config.excluded_columns)
+            self.add_table(
+                field,
+                encoder,
+                limit=config.limit,
+                index=config.index,
+                list_flatten=config.list_flatten,
+                map_flatten=config.map_flatten,
+                metadata=self._table_metadata(channels, field, row_type, config.excluded_columns),
+            )
             self._feed(field, field, encoder)
+            self._log_table(field, f"channel {field!r}", encoder)
 
         self._add_server_views()
 
@@ -398,17 +425,25 @@ class MountPerspectiveTables(GatewayModule):
                     f"Ensure '{channel}' is included in the channel selection or as a primary table."
                 )
             config = self._get_effective_config(table_name)
-            if config.excluded_columns is not None:
-                # Recompute the schema with different exclusions
-                encoder = _encoder_for(self._row_type(channels, channel), config.excluded_columns)
+            row_type = self._row_type(channels, channel)
+            excluded_columns = config.excluded_columns
+            if excluded_columns is not None:
+                encoder = _encoder_for(row_type, excluded_columns)
             else:
                 encoder = self._encoders[channel]
+                excluded_columns = self._get_effective_config(channel).excluded_columns
             self.add_table(
-                table_name, encoder, limit=config.limit, index=config.index, list_flatten=config.list_flatten, map_flatten=config.map_flatten
+                table_name,
+                encoder,
+                limit=config.limit,
+                index=config.index,
+                list_flatten=config.list_flatten,
+                map_flatten=config.map_flatten,
+                metadata=self._table_metadata(channels, channel, row_type, excluded_columns),
             )
             self._feed(channel, table_name, encoder)
+            self._log_table(table_name, f"channel {channel!r}", encoder)
 
-        # One push per channel, so a channel feeding several tables is buffered and encoded once.
         for channel in self._channel_groups:
             self._push_channel(channels, channel)
 
@@ -417,16 +452,17 @@ class MountPerspectiveTables(GatewayModule):
         for new_table_name, view_config in self.server_views.items():
             # Copy: `self.server_views` is user configuration and is read again on a reconnect.
             view_config = dict(view_config)
-            base_table = self._client.open_table(view_config.pop("table"))
+            base_table_name = view_config.pop("table")
+            base_table = self._client.open_table(base_table_name)
             view = base_table.view(**view_config)
             table = self._client.table(view, name=new_table_name)
             self._table_insts[new_table_name] = table
+            self._log_table(new_table_name, f"a view of table {base_table_name!r}")
             if (
                 view_config.get("group_by")
                 and table.get_index() is None
                 and self._get_effective_config(new_table_name).architecture == "client-server"
             ):
-                # Perspective indexes a grouped view's table by its `group_by` columns only in "flat" mode.
                 log.warning(
                     f"Server view {new_table_name} has no index, so its client-server replicas will keep groups that "
                     "empty and add rows on updates. Set its group_rollup_mode to 'flat' (with no split_by), or its "
@@ -441,15 +477,22 @@ class MountPerspectiveTables(GatewayModule):
         index: str | list[str] | None = None,
         list_flatten: ListFlatten = "cartesian",
         map_flatten: MapFlatten = "stringify_formatted",
+        metadata: dict[str, Any] | None = None,
     ):
         """Create a Perspective table, from an encoder or a Perspective schema.
 
         An encoder's table is created from its nested Arrow schema, so Perspective can check the
-        index against the list columns here, at startup, rather than on the first update.
+        index against the list columns here, at startup, rather than on the first update. A struct
+        type that overrides `psp_schema` has its table created from that instead.
+
+        `metadata` is Perspective's: a markdown `description` of the table, and one of each of its
+        `columns` by name. It is fixed for the life of the table.
         """
         if isinstance(schema, PspArrowEncoder):
-            schema = schema.empty_ipc()
-        self._table_insts[field] = self._client.table(schema, limit, index, name=field, list_flatten=list_flatten, map_flatten=map_flatten)
+            schema = schema.table_schema()
+        self._table_insts[field] = self._client.table(
+            schema, limit, index, name=field, list_flatten=list_flatten, map_flatten=map_flatten, metadata=metadata
+        )
         if index is not None and not self.null_unset_fields:
             self._partial_tables.add(field)
         else:
@@ -662,7 +705,7 @@ class MountPerspectiveTables(GatewayModule):
                 "default_limit": self.default_limit,
                 "indexes": {**self.indexes, **{k: v.index for k, v in self.tables.items() if v.index is not None}},
                 "default_index": self.default_index,
-                "architectures": {**self.architectures, **{k: v.architecture for k, v in self.tables.items()}},
+                "architectures": {**self.architectures, **{k: v.architecture for k, v in self.tables.items() if v.architecture is not None}},
                 "default_architecture": self.default_architecture,
                 "layouts": self.layouts,
                 "default_layout": self.default_layout,

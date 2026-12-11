@@ -44,7 +44,6 @@ modules:
       server_view:
         table: example
         group_by: ["z"]
-        # Leaves only, so the table is indexed by `z` and client-server replicas stay in step.
         group_rollup_mode: flat
   mount_rest_routes:
     _target_: csp_gateway.MountRestRoutes

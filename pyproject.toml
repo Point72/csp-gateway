@@ -99,13 +99,13 @@ server = [
     "hydra-core",
     "lerna",
     "meteorjson",
-    "perspective-python>=5.10,<5.11",
+    "perspective-python>=5.12,<5.13",
     "pyarrow",
     "pydantic>=2",
     "spaday>=0.13.0,<1",
     "spaday-dagre>=0.2.3",
     "spaday-regular-layout>=0.3.3",
-    "spaday-perspective==0.10.0",
+    "spaday-perspective==0.11.0",
     "spaday-trees>=0.2.3",
     "spaday-webawesome>=0.4.0",
     "transports>=0.12",
@@ -188,7 +188,7 @@ environment = {PATH="$HOME/.cargo/bin:$PATH", CARGO_TERM_COLOR="always"}
 skip = "*i686* *musllinux*"
 
 [tool.cibuildwheel.macos]
-environment = {PATH="$HOME/.cargo/bin:$PATH", CARGO_TERM_COLOR="always", MACOS_DEPLOYMENT_TARGET=11.0}
+environment = {PATH="$HOME/.cargo/bin:$PATH", CARGO_TERM_COLOR="always", MACOSX_DEPLOYMENT_TARGET="11.0"}
 archs = "arm64"
 
 [tool.coverage.run]

@@ -29,9 +29,6 @@ class Controls(GatewayStruct):
             self._lock.release()
 
     def update_str(self):
-        #  NOTE: Resolves a race between the Web API, which waits on `data`,
-        #  and Perspective, which renders `data` as JSON text. `data_str` is
-        #  the same JSON, set once so both see an identical value.
         self.lock()
         if self.data_str == "":
             self.data_str = meteorjson.dumps(self.data).decode()

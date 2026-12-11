@@ -1163,17 +1163,52 @@ Perspective shows what a struct's pydantic serializers return, as the REST API d
 - **A JSON-only serializer on a plain field**: every record is dumped in JSON mode for the fields the serializer applies to.
 - **A serializer anywhere else**: every record is dumped with `model_dump()` first, which makes a dict per record. A struct type that holds one of these, as a field or in a list, is read the same way.
 
-The serializers `GatewayStruct` and `csp.Enum` come with do not count.
+The serializer `GatewayStruct` comes with does not count, nor does an enum type's own JSON-only serializer that writes each member as its name, as those of `csp.Enum` and `ccflow.enums.Enum` do.
 
 A JSON-only serializer has to return a value of the field's own type, because the column's type comes from the field's annotation: one that formats a `float` as text fails the update, which is logged and dropped. Dates and times are the exception, and may be returned as ISO 8601 text. The serializer is not run on a field the record leaves unset.
 
 ### Changing a struct's columns
 
-A table's columns come from the struct type's `psp_arrow_encoder()`. To change them, return a `PspField` per field from `psp_field_overrides`, or pass more `excluded_columns` to the encoder in `psp_arrow_encoder`. Overriding `psp_schema` alone changes nothing, so a struct type whose `psp_schema` names other columns than its encoder gives fails at startup with a `TypeError` that lists the difference.
+A table's columns come from the struct type's `psp_arrow_encoder()`. To change them, return a `PspField` per field from `psp_field_overrides`, or pass more `excluded_columns` to the encoder in `psp_arrow_encoder`. A struct type that overrides `psp_schema` has its table created from the columns that returns, in place of the encoder's: Perspective then fills the columns the schema names from each update and drops the rest. That is how to show a dict of scalars as one column per key: set `map_flatten: pivot` for the table and name each key as `<field>.<key>` in `psp_schema`, since an empty table has no keys to make columns of. A table created this way has its index checked against its list columns on the first update, not at startup.
 
 ### The native column reader
 
 The `csp-gateway` wheel has a Rust extension, `csp_gateway.csp_gateway`, that reads numbers, strings, booleans, enums, dates and times into Arrow buffers in one pass over a batch. With it, the 10,000 records without a serializer above take about 2 ms. pyarrow builds the same columns for a value that is not exactly its column's type, and wherever the extension is not installed, as with the `csp-gateway-client` wheel.
+
+### Table and column descriptions
+
+Perspective shows a description of each table and column in its workspace panel and column settings, and its agent reads them along with the schema. `MountPerspectiveTables` takes them from the struct type and the channel, so there is nothing to configure:
+
+```python
+class Order(GatewayStruct):
+    """One row per order sent to the market."""
+
+    symbol: str = Field(description="Ticker.")
+    price: float = Field(gt=0, description="Limit price in **USD**.")
+    venue: Venue
+
+
+class MyChannels(GatewayChannels):
+    orders: ts[Order] = Field(None, description="Orders accepted today.")
+    rejects: ts[Order] = None
+```
+
+- **Table**: the channel's `Field(description=...)`, or else the struct type's own docstring. Here `orders` is "Orders accepted today." and `rejects` is "One row per order sent to the market."
+- **Column**: the field's `Field(description=...)`. The fields of a nested struct, or of the structs in a list, are described under their dotted column names, such as `venue.name`.
+- Descriptions are markdown, and fixed once the table is created.
+- A table made by `server_views` keeps the descriptions of its columns, but has none of its own.
+- A `client-server` table (the default architecture) is shown from a copy in the browser, which has the descriptions of the columns but not of the table. Use the `server` architecture for a table whose own description should show.
+
+To describe a struct type's tables another way, override `psp_metadata`:
+
+```python
+class Order(GatewayStruct):
+    @classmethod
+    def psp_metadata(cls, excluded_columns=None):
+        return {"description": "Orders.", "columns": {"symbol": {"description": "Ticker."}}}
+```
+
+Perspective refuses to create a table described with a column it does not have, and the gateway does not check for that. The default descriptions leave out excluded columns, and name the rest as the default `list_flatten` and `map_flatten` do.
 
 ## MountRestRoutes
 

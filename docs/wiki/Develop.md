@@ -123,6 +123,8 @@ and exposes the same values at `GET /ui-config`.
 - `FAVICON`: Browser-tab icon URL. Root-relative URLs honor `ROOT_PATH`. Spaday provider only.
 - `HEADER_LOGO` / `FOOTER_LOGO`: Logo image, given as an `http(s)` URL, a `data:` URI, an
   already-served URL path, or a local file path. Local files are served automatically.
+- `FOOTER`: Set to `false` to leave the page footer out, with its logo, its attribution and
+  anything modules add to it. Spaday provider only.
 - `CUSTOM_CSS`: List of CSS files to inject (URLs or local file paths).
 - `CUSTOM_JS`: List of Javascript files to inject (URLs or local file paths), imported as ES modules
   after the UI's own scripts.

@@ -12,7 +12,6 @@ from csp.typing import Numpy1DArray, NumpyNDArray
 from pydantic import GetPydanticSchema
 from pydantic_core import core_schema
 
-#: The serializer of an enum by its name. One object, so that it can be told from a struct type's own serializers.
 _enum_name = attrgetter("name")
 
 

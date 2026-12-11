@@ -330,7 +330,6 @@ if __name__ == "__main__":
                     "server_view": {
                         "table": "example",
                         "group_by": ["z"],
-                        # Leaves only, so the table is indexed by `z` and client-server replicas stay in step.
                         "group_rollup_mode": "flat",
                     },
                 },

@@ -137,6 +137,14 @@ registerHandler("gateway-log-selection", (event, tree) => {
   emit(tree.closest("#gateway-log-panel"), "gateway-log-path", { path });
 });
 
+// Perspective's "Pro" theme takes the page's `color-scheme` when a viewer is styled, so a
+// change to it reaches the viewers only through a restyle.
+registerHandler("gateway-restyle", async () => {
+  for (const viewer of document.querySelectorAll("perspective-viewer")) {
+    await viewer.restyleElement();
+  }
+});
+
 registerHandler("gateway-copy-link", async () => {
   const toasts = document.getElementById("gateway-toasts");
   try {

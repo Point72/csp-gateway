@@ -96,6 +96,11 @@ class Settings(BaseSettings):
         description="Footer logo image, given as an http(s) URL, a data URI, an absolute "
         "URL path, or a local file path (local files are served automatically).",
     )
+    FOOTER: bool = Field(
+        default=True,
+        description="Shows the page footer in the Spaday UI. When off, the footer logo, the attribution "
+        "and anything modules add to the footer regions are left out.",
+    )
     CUSTOM_JS: list[str] = Field(
         default_factory=list,
         description="Custom Javascript files to inject into the UI, given as URLs or local "

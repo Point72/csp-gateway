@@ -1,6 +1,6 @@
+import inspect
 import types
 from collections.abc import Callable, Container, Iterable
-from dataclasses import is_dataclass
 from datetime import date, datetime
 from enum import Enum as PyEnum
 from itertools import accumulate
@@ -16,8 +16,18 @@ from csp.impl.types.container_type_normalizer import ContainerTypeNormalizer
 from csp.impl.types.typing_utils import CspTypingUtils
 from numpy import ndarray
 from pydantic import BaseModel
-from pydantic_core import SchemaSerializer, core_schema
 from typing_extensions import TypeAliasType
+
+from .psp_model_dump import (
+    _attribute_reads,
+    _AttributeReads,
+    _ColumnDumps,
+    _DumpedRows,
+    _from_json,
+    _json_serialized,
+    _raw_dict_reader,
+    _raw_json_str,
+)
 
 try:
     from ...csp_gateway import psp as _psp_native
@@ -312,6 +322,38 @@ def _arrow_psp_schema(name: str, arrow_type: pyarrow.DataType, out: dict[str, ty
         out[name] = str
 
 
+def _column_descriptions(cls, excluded_columns: ExcludedColumns | None) -> dict[str, dict[str, str]]:
+    """Each column's `Field(description=...)`, by the name `psp_schema` gives the column."""
+    out = {}
+    for column in _columns(cls, excluded_columns):
+        if column.kind == "struct":
+            for name, description in _column_descriptions(column.py, column.sub_excluded).items():
+                out[f"{column.name}.{name}"] = description
+        elif description := cls.model_fields[column.name].description:
+            out[column.name] = {"description": description}
+    return out
+
+
+def psp_metadata(cls, excluded_columns: ExcludedColumns | None = None) -> dict[str, Any]:
+    """Perspective's metadata for a table of `cls`, which its viewer shows and its agent reads.
+
+    The class's own docstring describes the table, and each field's `Field(description=...)` its
+    column, named as `psp_schema` names it: those of a struct field, or of the structs in a list,
+    under the field's dotted name. Both are markdown. A class or field that says nothing is left out.
+
+    Args:
+        excluded_columns: Columns to exclude, as given to the encoder.
+    """
+    metadata: dict[str, Any] = {}
+    doc = cls.__dict__.get("__doc__")
+    if doc:
+        metadata["description"] = inspect.cleandoc(doc)
+    columns = _column_descriptions(cls, excluded_columns)
+    if columns:
+        metadata["columns"] = columns
+    return metadata
+
+
 def psp_schema(cls, excluded_columns: ExcludedColumns | None = None) -> dict[str, type]:
     """Returns the flattened perspective schema for a class.
 
@@ -337,27 +379,6 @@ def psp_schema(cls, excluded_columns: ExcludedColumns | None = None) -> dict[str
 
 def _json_str(value: Any) -> str:
     return meteorjson.dumps(value, default=str, option=meteorjson.OPT_NON_STR_KEYS).decode()
-
-
-class _NeedsDump(Exception):
-    """A dict holds a value `model_dump` would change, so its JSON text has to be written from the dumped dict."""
-
-
-def _raw_default(value: Any) -> str:
-    """`_json_str`'s fallback for a dict as its attribute holds it: text, for a value `model_dump` leaves as it is."""
-    # `model_dump` turns models and dataclasses into dicts, runs generators, and rebuilds sets, whose text follows their order.
-    if isinstance(value, (set, frozenset, types.GeneratorType)) or is_dataclass(value) or hasattr(type(value), "__pydantic_serializer__"):
-        raise _NeedsDump
-    return str(value)
-
-
-def _raw_json_str(value: Any) -> str:
-    """`_json_str` of a dict as its attribute holds it; `_NeedsDump` where the dumped dict could give other text."""
-    try:
-        # meteorjson writes dataclasses itself unless told not to, and `model_dump` can write them differently.
-        return meteorjson.dumps(value, default=_raw_default, option=meteorjson.OPT_NON_STR_KEYS | meteorjson.OPT_PASSTHROUGH_DATACLASS).decode()
-    except meteorjson.JSONEncodeError as error:
-        raise _NeedsDump from error
 
 
 def _enum_name(enum_cls: type) -> Callable[[Any], str]:
@@ -441,205 +462,6 @@ def _arrow_spec(cls, excluded_columns: ExcludedColumns | None) -> _ArrowSpec:
     return spec
 
 
-def _filler(spec: _ArrowSpec, own: Callable[[_ArrowSpec], Callable[[dict, Any], None] | None]) -> Callable[[dict, Any], None] | None:
-    """For the `model_dump` path: applies `own` to a dumped row and the record it was dumped from, and to the structs in them.
-
-    `own(spec)` is what to apply to the rows of one struct type, or None. None if neither `spec` nor a
-    struct nested in it has anything to apply.
-    """
-    fill_own = own(spec)
-    nested = {}
-    for column in spec.columns:
-        if column.kind == "struct":
-            fill_nested = _filler(spec.nested[column.name], own)
-            if fill_nested is not None:
-                nested[column.name] = (fill_nested, column.is_list)
-    if fill_own is None and not nested:
-        return None
-
-    def fill(row: dict, record: Any) -> None:
-        if fill_own is not None:
-            fill_own(row, record)
-        for name, (fill_nested, is_list) in nested.items():
-            dumped = row.get(name)
-            if dumped is None:
-                continue
-            value = getattr(record, name)
-            if not is_list:
-                fill_nested(dumped, value)
-                continue
-            for dumped_element, element in zip(dumped, value):
-                if dumped_element is not None:
-                    fill_nested(dumped_element, element)
-
-    return fill
-
-
-def _raw_filler(spec: _ArrowSpec) -> Callable[[dict, Any], None] | None:
-    """Sets the raw overrides of a dumped row from the record's attributes.
-
-    A cell is filled only where the dumped row has a value, so fields `model_dump` leaves out or None
-    stay null, as they are when reading attributes.
-    """
-    raw = {column.name: column.override.convert for column in spec.columns if column.kind == "override" and column.override.raw}
-    if not raw:
-        return None
-
-    def fill(row: dict, record: Any) -> None:
-        for name, convert in raw.items():
-            if row.get(name) is not None:
-                value = getattr(record, name)
-                row[name] = value if value is None or convert is None else convert(value)
-
-    return fill
-
-
-def _from_json(arrow_type: pyarrow.DataType) -> Callable[[Any], Any]:
-    """Turns a JSON-mode value into what a column of `arrow_type` is built from: JSON has dates and times as text."""
-    if pyarrow.types.is_timestamp(arrow_type) or pyarrow.types.is_date(arrow_type):
-        parse = datetime.fromisoformat if pyarrow.types.is_timestamp(arrow_type) else date.fromisoformat
-        return lambda value: parse(value) if isinstance(value, str) else value
-    if pyarrow.types.is_list(arrow_type):
-        element = _from_json(arrow_type.value_type)
-        return lambda value: [element(item) for item in value] if isinstance(value, list) else value
-    if pyarrow.types.is_struct(arrow_type):
-        children = {field.name: _from_json(field.type) for field in arrow_type}
-        return lambda value: {k: children[k](v) if k in children else v for k, v in value.items()} if isinstance(value, dict) else value
-    return lambda value: value
-
-
-def _json_filler(spec: _ArrowSpec) -> Callable[[dict, Any], None] | None:
-    """Sets the JSON-serialized columns of a dumped row from a JSON-mode dump of the record.
-
-    Only the fields the row has, so that a serializer is not run on a field the record leaves unset.
-    This is a second dump of every record, after the first: the slowest way a struct type is read.
-    """
-    converts = {field.name: _from_json(field.type) for field in spec.fields if field.name in spec.json}
-    if not converts:
-        return None
-
-    def fill(row: dict, record: Any) -> None:
-        names = converts.keys() & row.keys()
-        if names:
-            dumped = record.model_dump(mode="json", include=names, by_alias=False, warnings=False)
-            for name in names & dumped.keys():
-                row[name] = converts[name](dumped[name])
-
-    return fill
-
-
-# Reading attributes instead of `model_dump`. Attribute values equal what `model_dump` (python mode)
-# returns unless a serializer runs on the way, so a struct type is read this way where the only
-# serializers it meets are ones the columns below reproduce: GatewayStruct's own (the timestamp's is
-# JSON-only and gives the same time, and implicitly unset fields are nulled per record), csp's numpy
-# arrays (`tolist()`, which a list column reproduces), enums (always written as names), and raw
-# overrides (whose struct type asks for the attribute). A dict serialized to JSON text is written from
-# the attribute unless it holds something `model_dump` would change. A scalar or map column with a
-# serializer of its own, and an overridden field, are the only columns read through pydantic: the batch
-# is dumped in one call for them all, and a JSON-only serializer costs a JSON-mode `model_dump` per
-# record. Anything else (a serializer on the model or on a struct, enum or dict field) falls back to
-# `model_dump` for the whole struct type, which costs a dict per record.
-
-
-def _json_only(serializer: dict) -> bool:
-    return serializer.get("when_used", "always") in ("json", "json-unless-none")
-
-
-def _resolve(schema: dict, definitions: dict) -> dict:
-    """Follow definition references and validator wrappers, which carry no serialization of their own."""
-    while True:
-        kind = schema.get("type", "")
-        if kind == "definition-ref":
-            schema = definitions[schema["schema_ref"]]
-        elif kind.startswith("function-") and "serialization" not in schema and "schema" in schema:
-            schema = schema["schema"]
-        else:
-            return schema
-
-
-def _model_schema(cls) -> tuple[dict, dict, dict] | None:
-    """`cls`'s pydantic core schema as its model, its fields by name and the definitions they share; None for another shape."""
-    schema = cls.__pydantic_core_schema__
-    definitions: dict = {}
-    if schema.get("type") == "definitions":
-        definitions = {d["ref"]: d for d in schema["definitions"]}
-        schema = schema["schema"]
-    model = _resolve(schema, definitions)
-    if model.get("type") != "model":
-        return None
-    model_fields = _resolve(model["schema"], definitions)
-    if model_fields.get("type") != "model-fields":
-        return None
-    return model, model_fields["fields"], definitions
-
-
-def _json_serialized(cls, columns: list[_Column]) -> frozenset[str]:
-    """The columns of `cls` a JSON-only serializer applies to: the field's own, or the model's, which applies to them all.
-
-    Not GatewayStruct's serializer of the timestamp, nor csp's and the gateway's of an enum by its
-    name, which write as text what the column has already, nor an overridden column, which its
-    struct type says how to show.
-    """
-    from .base import GatewayStruct
-    from .enum_serialization import _enum_name, _serialize_array
-
-    try:
-        model, fields, definitions = _model_schema(cls) or ({}, {}, {})
-        names = [column.name for column in columns if column.kind != "override" and column.name in fields]
-        if _json_only(model.get("serialization") or {}):
-            return frozenset(names)
-        own = (GatewayStruct._serialize_timestamp, CspEnum._serialize, _enum_name, _serialize_array)
-
-        def is_own(serializer: dict) -> bool:
-            function = serializer.get("function")
-            # The serializer of an array of enums is a partial, of the enum type
-            return getattr(function, "func", function) in own
-
-        return frozenset(
-            name
-            for name in names
-            if any(_json_only(serializer) and not is_own(serializer) for serializer in _serializers(fields[name]["schema"], definitions))
-        )
-    except Exception:  # noqa: BLE001 -- best-effort read of pydantic's internal core schema, as `_reads_like_model_dump` is
-        return frozenset()
-
-
-def _runs_python_serializer(schema: dict, definitions: dict) -> bool:
-    """Whether a python-mode serializer can run anywhere in a field's schema, short of a nested model."""
-    return any(not _json_only(serializer) for serializer in _serializers(schema, definitions))
-
-
-def _serializers(schema: dict, definitions: dict) -> Iterable[dict]:
-    """The serializers anywhere in a field's schema, short of a nested model.
-
-    Nested models are checked as their own struct type.
-    """
-    seen: set[str] = set()
-    stack: list[Any] = [schema]
-    while stack:
-        node = stack.pop()
-        if isinstance(node, list):
-            stack.extend(node)
-            continue
-        if not isinstance(node, dict):
-            continue
-        kind = node.get("type")
-        if kind is not None:
-            if kind == "model":
-                # Its own serializer, and its fields, are checked when its struct type is.
-                continue
-            serializer = node.get("serialization")
-            if serializer is not None:
-                yield serializer
-            if kind == "definition-ref":
-                ref = node["schema_ref"]
-                if ref not in seen:
-                    seen.add(ref)
-                    stack.append(definitions.get(ref))
-                continue
-        stack.extend(value for key, value in node.items() if key not in ("serialization", "metadata", "default") and isinstance(value, (dict, list)))
-
-
 def _field_annotation(cls, name: str) -> Any:
     annotation = _strip_annotated(cls.model_fields[name].annotation)
     return _get_type_from_optional(annotation) if _is_optional(annotation) else annotation
@@ -647,83 +469,6 @@ def _field_annotation(cls, name: str) -> Any:
 
 def _is_numpy_field(cls, name: str) -> bool:
     return CspTypingUtils.is_numpy_array_type(_field_annotation(cls, name))
-
-
-class _AttributeReads(NamedTuple):
-    """The columns of a struct type that are not built from the attribute as it is. The rest are."""
-
-    #: Read through `model_dump`, as a python-mode serializer of the field changes them.
-    dumped: frozenset[str]
-    #: Read through a JSON-mode `model_dump`, as a JSON-only serializer of the field changes them.
-    json: frozenset[str]
-    #: Dict columns whose JSON text is written from the attribute: see `_raw_json_str`.
-    raw_dicts: frozenset[str]
-
-
-#: The column kinds a serializer of the field can apply to without the whole struct type going through `model_dump`.
-_SERIALIZED_KINDS = ("scalar", "map")
-
-#: What a dict field's schema can hold for its attribute to be worth writing as JSON text: `_raw_json_str` gives up on the rest.
-_RAW_DICT_SCHEMAS = frozenset({"default", "nullable", "dict", "list", "any", "str", "int", "float", "bool", "none"})
-
-
-def _schema_types(schema: dict) -> Iterable[str]:
-    """The type of every schema in a field's schema; a reference is reported, not followed."""
-    stack: list[Any] = [schema]
-    while stack:
-        node = stack.pop()
-        if isinstance(node, list):
-            stack.extend(node)
-        elif isinstance(node, dict):
-            if "type" in node:
-                yield node["type"]
-            stack.extend(
-                value for key, value in node.items() if key not in ("serialization", "metadata", "default") and isinstance(value, (dict, list))
-            )
-
-
-def _attribute_reads(spec: _ArrowSpec) -> _AttributeReads | None:
-    """How to read `spec.cls`'s columns to get what `model_dump` would give; None where its attributes cannot."""
-    try:
-        return _check_attribute_reads(spec)
-    except Exception:  # noqa: BLE001 -- best-effort read of pydantic's internal core schema; any failure means the safe fallback
-        # A schema this cannot read (one not yet built, or an unfamiliar shape) is left to `model_dump`.
-        return None
-
-
-def _check_attribute_reads(spec: _ArrowSpec) -> _AttributeReads | None:
-    from .base import GatewayStruct
-
-    cls = spec.cls
-    if issubclass(cls, GatewayStruct) and cls._implicitly_unset is not GatewayStruct._implicitly_unset:
-        return None
-    model_schema = _model_schema(cls)
-    if model_schema is None:
-        return None
-    model, fields, definitions = model_schema
-    serializer = model.get("serialization")
-    if serializer is not None and serializer.get("function") is not GatewayStruct._drop_implicitly_unset:
-        return None
-    dumped, json, raw_dicts = set(), set(), set()
-    for column in spec.columns:
-        field = fields.get(column.name)
-        if field is None or field.get("serialization_exclude") or "serialization_exclude_if" in field:
-            return None
-        if column.name in spec.json:
-            if column.kind not in _SERIALIZED_KINDS:
-                return None
-            json.add(column.name)
-        elif column.kind == "dict":
-            if not _runs_python_serializer(field["schema"], definitions) and _RAW_DICT_SCHEMAS.issuperset(_schema_types(field["schema"])):
-                raw_dicts.add(column.name)
-        elif column.kind in ("enum", "text", "override") or (column.is_list and _is_numpy_field(cls, column.name)):
-            # Enums and text unions are converted from the attribute, and an override is read as it asks to be.
-            continue
-        elif _runs_python_serializer(field["schema"], definitions):
-            if column.kind not in _SERIALIZED_KINDS:
-                return None
-            dumped.add(column.name)
-    return _AttributeReads(frozenset(dumped), frozenset(json), frozenset(raw_dicts))
 
 
 _Builder = Callable[[list[Any]], pyarrow.Array]
@@ -784,50 +529,6 @@ def _list_builder(element: _Builder, arrow_type: pyarrow.ListType, numpy_values:
     return build
 
 
-#: Records per call of a `_rows_serializer`, which bounds the dicts alive at once: see `_AttributeColumns.arrays`.
-_SERIALIZE_CHUNK = 256
-
-
-def _rows_serializer(cls) -> SchemaSerializer | None:
-    """A ``list[cls]`` serializer for dumping a batch in one call; None for a schema it cannot be made from.
-
-    Without GatewayStruct's own model serializer, which calls back into Python for every record to drop
-    the fields it leaves unset: `_AttributeColumns` nulls those itself.
-    """
-    try:
-        from .base import GatewayStruct, _unwrap_copy
-
-        schema = cls.__pydantic_core_schema__
-        root, definitions = (schema["schema"], schema["definitions"]) if schema.get("type") == "definitions" else (schema, None)
-        root, model = _unwrap_copy(root)
-        if model.get("type") != "model":
-            return None
-        serializer = model.get("serialization")
-        if serializer is not None:
-            if serializer.get("function") is not GatewayStruct._drop_implicitly_unset:
-                return None
-            del model["serialization"]
-        rows = core_schema.list_schema(root)
-        if definitions is not None:
-            rows = core_schema.definitions_schema(rows, definitions)
-        return SchemaSerializer(rows, model.get("config"))
-    except Exception:  # noqa: BLE001 -- best-effort read of pydantic's internal core schema; each record is dumped by itself instead
-        return None
-
-
-def _raw_dict_reader(name: str, raw: Callable[[Any], Any], fix: Callable[[Any], Any]) -> Callable[[Any, Any], Any]:
-    """Reads a dict column's cell from the attribute, or from the record's `model_dump` where that could differ."""
-
-    def read(value: Any, record: Any) -> Any:
-        try:
-            return raw(value)
-        except _NeedsDump:
-            dumped = record.model_dump(include={name}, by_alias=False, warnings=False).get(name)
-            return None if dumped is None else fix(dumped)
-
-    return read
-
-
 def _native_kinds() -> dict[pyarrow.DataType, int]:
     if _psp_native is None:
         return {}
@@ -880,7 +581,6 @@ class _AttributeColumns:
         #: What a None record reads as: a null in every column.
         self._null_row = dict.fromkeys(self._names)
         raw = [column for column in spec.columns if column.kind == "override" and column.override.raw]
-        #: Raw overrides, whose `convert` takes the attribute itself.
         self._raw = {column.name: column.override.convert for column in raw}
         #: Dict columns whose JSON text is written from the attribute.
         self._raw_dicts = {
@@ -913,24 +613,27 @@ class _AttributeColumns:
             and (native := _native_column(column, field.type, column.name in self._maybe_unset)) is not None
         )
         self._native_types = {field.name: field.type for field in spec.fields}
-        self._cls = spec.cls
-        self._serializer = _rows_serializer(spec.cls) if self._dumped else None
+        self._dumps = _ColumnDumps(spec.cls, self._maybe_unset, batched=bool(self._dumped))
         self._extract = _psp_native.extract if self._native else None
+
+    def describe(self) -> str:
+        """How the columns are read, for a log: how many natively, and which through the dumps that cost more."""
+        parts = [f"arrow encoder, ({len(self._native)} of {len(self._names)} native)"]
+        if self._dumped:
+            parts.append(f"columns through model_dump: {', '.join(self._dumped)}")
+        if self._json:
+            parts.append(f"records through model_dump: {', '.join(self._json)}")
+        return "; ".join(parts)
 
     def unset(self, record: Any) -> frozenset[str]:
         """The columns `record` leaves unset, which `model_dump` would leave out of it."""
         return self._maybe_unset - record.__pydantic_fields_set__
 
     def arrays(self, records: list[Any], without: Container[str] = ()) -> list[pyarrow.Array]:
-        """One array per column, less those named in `without`; a `None` record is a null row of every column.
-
-        Nothing is made per record that the garbage collector tracks: such objects, alive until the
-        batch is encoded, are promoted to its oldest generation and set off full collections, which
-        hold the GIL while they sweep every live object.
-        """
+        """One array per column, less those named in `without`; a `None` record is a null row of every column."""
         native = self._native_arrays(records, without)
-        dumped = self._dump(records, [name for name in self._dumped if name not in without], "python") if self._dumped else {}
-        json = self._dump(records, [name for name in self._json if name not in without], "json") if self._json else {}
+        dumped = self._dumps.dump(records, [name for name in self._dumped if name not in without], "python") if self._dumped else {}
+        json = self._dumps.dump(records, [name for name in self._json if name not in without], "json") if self._json else {}
         values_of = self._reader(records)
         out = []
         for name, build in zip(self._names, self._builders):
@@ -983,47 +686,6 @@ class _AttributeColumns:
         fields_sets = [maybe_unset if record is None else record.__pydantic_fields_set__ for record in records]
         return fields, None if all(map(maybe_unset.issubset, fields_sets)) else fields_sets
 
-    def _dump(self, records: list[Any], names: list[str], mode: str) -> dict[str, list[Any]]:
-        """The `model_dump` values of the columns in `names`: from one call for the batch where it can be, or one dump per record."""
-        out: dict[str, list[Any]] = {name: [] for name in names}
-        if not names:
-            return out
-        if mode == "python" and self._serializer is not None and set(map(type, records)) <= {self._cls, type(None)}:
-            return self._dump_rows(records, out)
-        include = frozenset(names)
-        # A JSON-only serializer is not run on a field the record leaves unset; a python-mode one is, as `model_dump` runs it.
-        maybe_unset = self._maybe_unset & include if mode == "json" else frozenset()
-        appends = [(name, out[name].append) for name in names]
-        for record in records:
-            # Dropped once its values are taken, so no dict per record outlives the loop.
-            dumped = None
-            if record is not None:
-                wanted = include - (maybe_unset - record.__pydantic_fields_set__) if maybe_unset else include
-                dumped = record.model_dump(mode=mode, include=set(wanted), by_alias=False, warnings=False) if wanted else {}
-            for name, append in appends:
-                append(None if dumped is None else dumped.get(name))
-        return out
-
-    def _dump_rows(self, records: list[Any], out: dict[str, list[Any]]) -> dict[str, list[Any]]:
-        """`_dump` in python mode for records that are all exactly the struct type, without a Python call per record."""
-        present = [record for record in records if record is not None]
-        include = {"__all__": set(out)}
-        for start in range(0, len(present), _SERIALIZE_CHUNK):
-            rows = self._serializer.to_python(present[start : start + _SERIALIZE_CHUNK], include=include, by_alias=False, warnings=False)
-            for name, values in out.items():
-                values.extend([row.get(name) for row in rows])
-        # What GatewayStruct's serializer would have dropped, and the rows of the records that are None.
-        unset = [name for name in out if name in self._maybe_unset]
-        if unset:
-            fields_sets = [record.__pydantic_fields_set__ for record in present]
-            for name in unset:
-                out[name] = [value if name in fields_set else None for value, fields_set in zip(out[name], fields_sets)]
-        if len(present) != len(records):
-            for name, values in out.items():
-                dumped = iter(values)
-                out[name] = [None if record is None else next(dumped) for record in records]
-        return out
-
     def _native_arrays(self, records: list[Any], without: Container[str]) -> dict[str, pyarrow.Array]:
         """The columns `_psp_native` reads, by name; none where a value is not exactly its column's type."""
         columns = tuple(column for column in self._native if column[0] not in without) if without else self._native
@@ -1045,8 +707,6 @@ def _attribute_columns(spec: _ArrowSpec) -> _AttributeColumns | None:
     for column, field in zip(spec.columns, spec.fields):
         arrow_type = field.type
         if column.kind in ("dict", "override") or column.name in reads.dumped or column.name in reads.json:
-            # Fixed up in `_AttributeColumns.arrays`: dicts to JSON text, lists included, overrides by their `convert`.
-            # A raw override's column is built the same way, from converted attributes.
             builders.append(_array_builder(arrow_type))
             continue
         element_type = arrow_type.value_type if column.is_list else arrow_type
@@ -1067,37 +727,6 @@ def _attribute_columns(spec: _ArrowSpec) -> _AttributeColumns | None:
 
 #: Records per call of `_AttributeColumns.arrays`. `_psp_native` holds the GIL for a whole call, and the csp engine thread needs it to tick.
 _ENCODE_CHUNK = 5_000
-
-
-def _flat_type(py: Any) -> type:
-    """A `psp_schema` type as `_arrow_psp_schema` names it."""
-    arrow_type = _scalar_arrow_type(py)
-    out: dict[str, type] = {}
-    _arrow_psp_schema("", pyarrow.string() if arrow_type is None else arrow_type, out)
-    return out[""]
-
-
-def _check_psp_schema(spec: _ArrowSpec, excluded_columns: ExcludedColumns | None) -> None:
-    """Fail where a struct type's own `psp_schema`, or that of a struct it holds, names columns the encoder does not give.
-
-    Tables are made from the encoder, so an overridden `psp_schema` changes nothing by itself.
-    """
-    hook = getattr(spec.cls, "psp_schema", None)
-    if getattr(hook, "__func__", None) not in (None, PerspectiveUtilityMixin.psp_schema.__func__):
-        declared = {name: _flat_type(py) for name, py in hook(excluded_columns).items()}
-        encoded: dict[str, type] = {}
-        for field in spec.fields:
-            _arrow_psp_schema(field.name, field.type, encoded)
-        if declared != encoded:
-            differing = sorted(name for name in declared.keys() & encoded.keys() if declared[name] is not encoded[name])
-            raise TypeError(
-                f"{spec.cls.__name__}.psp_schema is overridden, but its Perspective columns come from its encoder, which gives others: "
-                f"only in psp_schema {sorted(declared.keys() - encoded.keys())}, only in the encoder {sorted(encoded.keys() - declared.keys())}, "
-                f"of another type {differing}. Change the columns with psp_field_overrides or psp_arrow_encoder instead."
-            )
-    for column in spec.columns:
-        if column.kind == "struct":
-            _check_psp_schema(spec.nested[column.name], column.sub_excluded)
 
 
 class PspArrowEncoder:
@@ -1122,15 +751,30 @@ class PspArrowEncoder:
 
     def __init__(self, cls: type, excluded_columns: ExcludedColumns | None = None):
         spec = _arrow_spec(cls, excluded_columns)
-        _check_psp_schema(spec, excluded_columns)
         self.cls = cls
-        #: The nested Arrow schema of the rows `encode` produces.
+        self._excluded_columns = excluded_columns
         self.schema = pyarrow.schema(spec.fields)
-        self._fix = _struct_fixer(spec.fixers) if spec.fixers else None
-        self._fill_json = _filler(spec, _json_filler)
-        self._fill_raw = _filler(spec, _raw_filler)
+        self._dumped_rows = _DumpedRows(spec, _struct_fixer(spec.fixers) if spec.fixers else None)
         self._attributes = _attribute_columns(spec)
         self._warned_of_dropped = False
+
+    def describe(self) -> str:
+        """Which path records take, for a log: the fast one, with the columns that cost more, or the slow one."""
+        if self._attributes is None:
+            return "slow path, every record through model_dump"
+        return self._attributes.describe()
+
+    def table_schema(self) -> bytes | dict[str, type]:
+        """What a Perspective table of these rows is created from.
+
+        The struct type's own `psp_schema` where it overrides it, as Perspective takes it: the columns
+        are then the struct type's to declare. A map shown with `map_flatten="pivot"` needs that, as its
+        keys are columns an empty table cannot give. Otherwise `empty_ipc`.
+        """
+        hook = getattr(self.cls, "psp_schema", None)
+        if getattr(hook, "__func__", None) not in (None, PerspectiveUtilityMixin.psp_schema.__func__):
+            return hook(self._excluded_columns)
+        return self.empty_ipc()
 
     def empty_ipc(self) -> bytes:
         """An Arrow IPC stream of the schema with no rows, which creates a Perspective table of these rows."""
@@ -1181,16 +825,7 @@ class PspArrowEncoder:
 
     def _encode_dumped(self, items: list[Any], partial: bool = False) -> pyarrow.Table:
         """Encode through `model_dump`, for struct types whose attributes could serialize differently."""
-        rows = [item.model_dump(by_alias=False, warnings=False) for item in items]
-        if self._fill_json is not None:
-            for row, item in zip(rows, items):
-                self._fill_json(row, item)
-        if self._fix is not None:
-            for row in rows:
-                self._fix(row)
-        if self._fill_raw is not None:
-            for row, item in zip(rows, items):
-                self._fill_raw(row, item)
+        rows = self._dumped_rows(items)
         unset = set(self.schema.names).difference(rows[0]) if partial and rows else ()
         if unset and not self._warned_of_dropped:
             self._warn_of_dropped(unset, rows)
@@ -1204,6 +839,9 @@ class PerspectiveUtilityMixin:
     @classmethod
     def psp_schema(cls, excluded_columns: ExcludedColumns | None = None) -> dict[str, type]:
         """Return the perspective schema.
+
+        A struct type that overrides this has its table created from what it returns, in place of the
+        encoder's Arrow schema: see `PspArrowEncoder.table_schema`.
 
         Args:
             excluded_columns: Columns to exclude from the schema.
@@ -1227,6 +865,19 @@ class PerspectiveUtilityMixin:
             excluded_columns: The struct type's columns to exclude, as given to its encoder.
         """
         return {}
+
+    @classmethod
+    def psp_metadata(cls, excluded_columns: ExcludedColumns | None = None) -> dict[str, Any]:
+        """What Perspective is told of this struct type's tables: `{"description": ..., "columns": {name: {"description": ...}}}`.
+
+        By default the class docstring and each field's ``Field(description=...)``, fields of nested
+        structs by dotted column name. Override to describe a table another way. Perspective refuses
+        a table described with a column it does not have.
+
+        Args:
+            excluded_columns: The struct type's columns to exclude, as given to its encoder.
+        """
+        return psp_metadata(cls, excluded_columns)
 
     @classmethod
     def psp_arrow_encoder(cls, excluded_columns: ExcludedColumns | None = None) -> PspArrowEncoder:
