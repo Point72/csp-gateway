@@ -635,9 +635,6 @@ class TestDefaultLayout:
 
 
 class TestTableOptions:
-    """Per-table `architecture`/`index`/`limit` reach the panel, which is what mirrors a
-    `client-server` table into a local worker instead of reading it off the websocket."""
-
     @staticmethod
     def _table_specs(panel):
         return panel.to_node()["bindings"]["config"]["compute"]["fields"]["tables"]["value"]
@@ -646,13 +643,13 @@ class TestTableOptions:
         panel = _bare_ui().perspective_panel(route="/perspective", tables=["orders"])
         assert self._table_specs(panel) == ["orders"]
 
-    @pytest.mark.parametrize("master_theme", [None, "Sidebar"])
-    def test_channel_defaults_and_storage_are_configured_from_python(self, master_theme):
+    def test_channel_defaults_and_storage_are_configured_from_python(self):
         ui = _bare_ui()
         channels = {"orders": {"table": "orders", "columns": ["quantity"]}}
-        panel = ui.perspective_panel(route="/perspective", tables=["orders"], channels=channels, master_theme=master_theme)
-        assert panel.to_node()["bindings"]["config"]["compute"]["fields"]["channels"]["value"] == channels
-        assert panel.to_node()["bindings"]["config"]["compute"]["fields"]["master_theme"]["value"] == master_theme
+        panel = ui.perspective_panel(route="/perspective", tables=["orders"], channels=channels)
+        fields = panel.to_node()["bindings"]["config"]["compute"]["fields"]
+        assert fields["channels"]["value"] == channels
+        assert "master_theme" not in fields
         assert ui._store_persistence == {"saved_layout": "csp_gateway_demo_config"}
         ui.persist_store(legacy_layout="old-layout")
         assert ui._store_persistence["legacy_layout"] == "old-layout"
@@ -670,21 +667,24 @@ class TestTableOptions:
             "fills",
         ]
 
-    def test_module_reports_effective_architecture_index_and_limit(self):
+    def test_module_reports_effective_architecture_only(self):
         module = MountPerspectiveTables(
             channel_selection=["example"],
             default_architecture="server",
             architectures={"example": "client-server"},
             indexes={"example": "id"},
-            limits={"example": 5},
         )
-        assert module._ui_table_options("example") == {"architecture": "client-server", "index": "id", "limit": 5}
+        assert module._ui_table_options("example") == {"architecture": "client-server"}
 
-    def test_multi_index_table_reports_the_computed_index(self):
+        module = MountPerspectiveTables(channel_selection=["example"], limits={"example": 5}, default_index="id")
+        assert module._ui_table_options("example") == {"architecture": "client-server"}
+
         module = MountPerspectiveTables(channel_selection=["example"], indexes={"example": ["a", "b"]})
-        module._computed_indexes["example"] = ("a-b", ["a", "b"])
+        assert module._ui_table_options("example") == {"architecture": "client-server"}
 
-        assert module._ui_table_options("example")["index"] == "a-b"
+    def test_server_views_do_not_get_the_default_index(self):
+        module = MountPerspectiveTables(default_index="id", server_views={"by_g": {"table": "base", "group_by": ["g"], "group_rollup_mode": "flat"}})
+        assert module._ui_table_options("by_g") == {"architecture": "client-server"}
 
 
 class TestActionFailureToast:
@@ -776,20 +776,21 @@ class TestWorkspaceSignals:
         # The detail is an Error for JS failures and a bare string from Perspective itself.
         assert "detail.message" in node and '"path": "detail"' in node
 
+    def test_the_panel_uses_the_theme_that_follows_the_page_color_scheme(self):
+        panel = _bare_ui().perspective_panel(route="/perspective", tables=["orders"]).to_node()
+        assert panel["props"]["theme"] == {"Str": "Pro"}
+        assert "theme" not in panel["bindings"]
+
     def test_copy_errors_are_reported_in_a_toast(self):
         panel = _bare_ui().perspective_panel(route="/perspective", tables=["orders"]).to_node()
-        action = panel["events"]["perspective-copy-error"]
+        guard = panel["events"]["perspective-copy-error"]
+        from spaday.actions import concat, eq, event_prop, not_
+
+        assert guard["cond"] == not_(eq(event_prop("detail.message"), "Nothing is selected")).to_dict()
+        action = guard["then"]
         assert action["method"] == "notify"
         assert action["target"] == {"ref": "id", "id": "gateway-toasts"}
-        from spaday.actions import concat, cond, event_prop
-
-        assert (
-            action["args"][0]["fields"]["message"]
-            == concat(
-                event_prop("detail.message"),
-                cond(event_prop("detail.error.message"), concat(" ", event_prop("detail.error.message")), ""),
-            ).to_dict()
-        )
+        assert action["args"][0]["fields"]["message"] == concat("Copy failed: ", event_prop("detail.message")).to_dict()
         assert action["args"][0]["fields"]["tone"] == {"expr": "lit", "value": "danger"}
 
     def test_ready_is_recorded_and_seeded_false(self):
@@ -873,6 +874,12 @@ class TestDarkBoot:
             'cleanups.push(store.subscribe("dark", (v) => { try { localStorage.setItem("csp-gateway:dark", JSON.stringify(v)); } catch {} }));'
             in page
         )
+
+    def test_the_toggle_sets_the_page_color_scheme(self, client: TestClient):
+        page = client.get("/").text
+        assert ":root { color-scheme: light; }" in page and ":root.wa-dark { color-scheme: dark; }" in page
+        # Perspective takes the page's scheme when it styles a viewer, so the toggle restyles them too.
+        assert '"handler": "gateway-restyle"' in client.get("/tree.json").text
 
 
 class TestSpadayPerspectiveLayoutActions:

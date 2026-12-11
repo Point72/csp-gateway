@@ -30,6 +30,16 @@ class TestUiCustomization:
         finally:
             gateway.stop()
 
+    @pytest.mark.parametrize(("settings", "shown"), [({}, True), ({"FOOTER": False, "FOOTER_LOGO": "https://example.com/logo.png"}, False)])
+    def test_the_footer_can_be_turned_off(self, tmp_path, settings, shown):
+        client, gateway = _make_client(tmp_path, **settings)
+        try:
+            tree = client.get("/tree.json").text
+            assert ('"spa-footer"' in tree) is shown
+            assert ("Built with" in tree) is shown
+        finally:
+            gateway.stop()
+
     def test_ui_config_endpoint(self, tmp_path):
         client, gateway = _make_client(
             tmp_path,

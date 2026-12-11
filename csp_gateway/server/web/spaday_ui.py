@@ -157,16 +157,19 @@ def _resolve_component_package(value: Any) -> Any:
     return resolved
 
 
-# Page-level resets that spaday's document template does not ship. The shell supplies its own light
-# and dark values for the ``spa-*`` tokens, keyed off the ``wa-dark`` class that
-# ``App().bind_root_class("wa-dark", "dark")`` toggles, and WebAwesome sets the matching
-# ``color-scheme`` so the page canvas follows. Only the few tokens below are restated, to take the
-# blue out of the chrome; ``:where()`` gives the shell's own values zero specificity, so a plain
-# class selector wins.
+# Page-level resets that spaday's document template does not ship. The header's theme toggle flips
+# the ``wa-dark`` class on the root (``App().bind_root_class("wa-dark", "dark")``), and the page's
+# ``color-scheme`` follows it here. That one property is what switches Perspective's "Pro" theme,
+# whose colours are all ``light-dark()``, and the page canvas with it. The shell supplies its own
+# light and dark values for the ``spa-*`` tokens off the same class. Only the few tokens below are
+# restated, to take the blue out of the chrome; ``:where()`` gives the shell's own values zero
+# specificity, so a plain class selector wins.
 PAGE_CSS = """<style>
+      :root { color-scheme: light; }
+      :root.wa-dark { color-scheme: dark; }
       html, body { height: 100%; }
       body { margin: 0; font-family: system-ui, sans-serif; }
-      /* Perspective's Pro themes are near-neutral greys (its surface is #242526), so the shell's
+      /* Perspective's Pro theme is near-neutral greys (its dark surface is #242526), so the shell's
          blue-leaning neutrals read as a colour clash against the data. These keep each token's
          lightness and drop the hue, leaving the chrome a shade darker than the tables. Light is
          the unclassed default -- only ``wa-dark`` is toggled on the root -- so the base values go
@@ -211,6 +214,7 @@ MAIN_PAGE_CSS = """<style>
          edge color via context-stroke. */
       .gateway-sets .spaday-dagre-edge-line { stroke: #f66; stroke-width: 2; }
       .gateway-gets .spaday-dagre-edge-line { stroke-width: 2; stroke-dasharray: 5 5; }
+      spaday-regular-layout.spa regular-layout-frame { --rl-tab-width: 1fr !important; }
     </style>"""
 
 # The login and logout pages: one centred card on the page canvas.
@@ -621,20 +625,20 @@ class GatewayUI:
         default_layout: dict[str, Any] | None = None,
         table_options: dict[str, dict[str, Any]] | None = None,
         channels: dict[str, dict[str, Any]] | None = None,
-        master_theme: str | None = None,
         shared_layouts_route: str | None = None,
     ) -> Any:
-        """A Perspective workspace panel (the primary data view), bound to the theme + `view` state.
+        """A Perspective workspace panel (the primary data view), bound to the `view` state.
 
         Data rides Perspective's own websocket at ``route``; the panel only carries the workspace
         layout/theme config. ``default_layout`` replaces the generated initial layout when supplied.
         Otherwise ``default_tables`` are the ones the generated layout opens, defaulting to all of
         ``tables``. ``schemas`` (table name -> column name -> type) lets the generated layout apply
         per-table defaults (timestamp sort, hidden id column). ``table_options`` carries each table's
-        ``architecture``/``index``/``limit``, which is what puts a ``client-server`` table in a local
-        worker rather than reading it off the websocket. ``channels`` supplies configurations for
-        channels opened through the panel's picker or ``openChannel`` method. Add it to `Region.MAIN`.
-        ``master_theme`` overrides the theme of filter-source panels; other panels follow the page theme.
+        ``architecture``, which is what puts a ``client-server`` table in a local worker (a replica that
+        inherits the server table's index and limit) rather than reading it off the websocket.
+        ``channels`` supplies configurations for tables opened through the panel's ``openChannel``
+        method. Add it to `Region.MAIN`. Every panel, masters included, uses Perspective's "Pro" theme,
+        which follows the page's ``color-scheme``.
         ``shared_layouts_route`` serves layouts by id; a page opened with ``?layout=<id>`` starts on it.
         """
         tables = list(tables or [])
@@ -692,7 +696,7 @@ class GatewayUI:
             PerspectivePanel()
             .prop("id", _WORKSPACE_ID)
             .style(height="100%", display="block", overflow="hidden")
-            .compute("theme", cond(field("dark"), "dark", "light"))
+            .prop("theme", "Pro")
             .compute(
                 "config",
                 obj(
@@ -701,7 +705,6 @@ class GatewayUI:
                         "tables": table_specs,
                         "layout": layout_expr,
                         "channels": channels or {},
-                        "master_theme": master_theme,
                     }
                 ),
             )
@@ -726,17 +729,12 @@ class GatewayUI:
             )
             .on(
                 "perspective-copy-error",
-                Invoke(
-                    by_id(_TOAST_ID),
-                    "notify",
-                    obj(
-                        {
-                            "message": concat(
-                                event_prop("detail.message"),
-                                cond(event_prop("detail.error.message"), concat(" ", event_prop("detail.error.message")), ""),
-                            ),
-                            "tone": "danger",
-                        }
+                If(
+                    not_(eq(event_prop("detail.message"), "Nothing is selected")),
+                    Invoke(
+                        by_id(_TOAST_ID),
+                        "notify",
+                        obj({"message": concat("Copy failed: ", event_prop("detail.message")), "tone": "danger"}),
                     ),
                 ),
             )
@@ -778,8 +776,8 @@ class GatewayUI:
     def save_layout_button(self) -> Any:
         """A header button that saves the current Perspective workspace in the browser.
 
-        `saveClean` strips the transient fields (theme, column size overrides) before the layout is
-        persisted to localStorage. Saving updates the custom layout and selects it.
+        `saveClean` is spaday's portable save; the result is persisted to localStorage. Themes and column widths are kept; the panel's "Pro"
+        theme is applied again on restore. Saving updates the custom layout and selects it.
         """
         return (
             WaButton(appearance="plain", title="Save current layout")
@@ -801,7 +799,8 @@ class GatewayUI:
     def download_layout_button(self) -> Any:
         """A header button that downloads the current Perspective workspace as a JSON file.
 
-        The file is assembled client-side from `saveClean` — no server round-trip.
+        The file is assembled client-side from `saveClean`, spaday's portable save, which keeps themes
+        and column widths — no server round-trip.
         """
         return (
             WaButton(appearance="plain", title="Download layout")
@@ -819,7 +818,9 @@ class GatewayUI:
     def share_layout_button(self, route: str) -> Any:
         """A header button that stores the current Perspective workspace on the server for sharing.
 
-        The returned id goes into the URL as ``?layout=<id>`` and the link is copied to the clipboard.
+        The workspace comes from `saveClean`, spaday's portable save, which keeps themes and column
+        widths. The returned id goes into the URL as ``?layout=<id>`` and the link is copied to the
+        clipboard.
         """
         return (
             WaButton(appearance="plain", title="Share layout link")
@@ -1126,11 +1127,13 @@ class GatewayUI:
         logo_img = element("img", src=self.url(header_logo), alt=title).style(height="1.8rem")
         title_el = element("strong").text(title).style(font_size="1.1rem", letter_spacing=".02em")
         version_el = element("span").text(str(version)).style(opacity="0.6", font_size="0.8rem") if version else None
-        # Theme toggle: an icon-only button that flips the `dark` field via ToggleField; the WebAwesome
-        # icon reactively follows it (sun when dark -> click for light; moon when light -> click for dark).
+        # Theme toggle: an icon-only button that flips the `dark` field via ToggleField, and with it the
+        # page's `color-scheme` (see `PAGE_CSS`); the WebAwesome icon reactively follows it (sun when dark
+        # -> click for light; moon when light -> click for dark). Perspective reads the page's scheme
+        # when it styles a viewer, not live, so the click also restyles the viewers.
         theme_toggle = (
             WaButton(appearance="plain", title="Toggle theme")
-            .on("click", ToggleField("dark"))
+            .on("click", Sequence(ToggleField("dark"), NamedJs("gateway-restyle")))
             .child(WaIcon().compute("name", cond(field("dark"), "sun", "moon")))
         )
         email = getattr(self._settings, "EMAIL", None)
@@ -1138,8 +1141,6 @@ class GatewayUI:
         attribution = (
             element("span")
             .child("Built with ")
-            .child(element("a", href="https://github.com/perspective-dev/perspective", target="_blank").text("Perspective").style(color="inherit"))
-            .child(" and ")
             .child(element("a", href="https://github.com/1kbgz/spaday", target="_blank").text("Spaday").style(color="inherit"))
         )
 
@@ -1188,9 +1189,12 @@ class GatewayUI:
 
         main_content = self._main_content(workspace, bottom_drawer_items, bottom_drawer_panels, bottom_tabbed, bottom_label, panels=panels)
 
-        footer_logo_el = element("img", src=self.url(footer_logo), alt=title).style(height="1.2rem") if footer_logo else None
-        footer_left = self._region(Region.FOOTER_LEFT, (-10, footer_logo_el))
-        footer_right = self._region(Region.FOOTER_RIGHT, (100, attribution))
+        # `FOOTER=False` leaves both regions empty, and the shell emits no footer for empty regions.
+        footer_left = footer_right = ()
+        if getattr(self._settings, "FOOTER", True):
+            footer_logo_el = element("img", src=self.url(footer_logo), alt=title).style(height="1.2rem") if footer_logo else None
+            footer_left = self._region(Region.FOOTER_LEFT, (-10, footer_logo_el))
+            footer_right = self._region(Region.FOOTER_RIGHT, (100, attribution))
 
         # Compose via spaday's AppShell: it lays out Nav / Body(Gutter, Main, Gutter) / Footer and places
         # the drawer/overlay contributions at the App root. `containers` styles the region wrappers
@@ -1528,9 +1532,8 @@ class GatewayUI:
     .gateway-startup {{
       position: fixed; inset: 0; z-index: 100000;
       display: flex; flex-direction: column; align-items: center; justify-content: center;
-      color-scheme: light; background: light-dark(#fff, #242526); color: light-dark(#161616, #fff);
+      background: light-dark(#fff, #242526); color: light-dark(#161616, #fff);
     }}
-    :root.wa-dark .gateway-startup {{ color-scheme: dark; }}
     #gateway-startup-loader img {{ width: 100%; height: 100%; object-fit: contain; }}
     </style>
     <div id="gateway-startup-loader" class="gateway-startup" role="status" aria-label="Loading {escape(title, quote=True)}">

@@ -1,0 +1,16 @@
+[package]
+name = "csp_gateway"
+version = "3.0.0"
+authors = ["Point72, L.P. <OpenSource@point72.com>"]
+edition = "2021"
+license = "Apache-2.0"
+readme = "../README.md"
+repository = "https://github.com/Point72/csp-gateway"
+description = "csp-gateway is a framework for building high-performance streaming applications"
+
+[lib]
+name = "csp_gateway"
+path = "src/lib.rs"
+crate-type = ["rlib"]
+
+[dependencies]

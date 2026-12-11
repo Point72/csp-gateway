@@ -4,6 +4,10 @@ updates:
     directory: "/"
     schedule:
       interval: "monthly"
+    groups:
+      github-actions:
+        patterns:
+          - "*"
     labels:
       - "part: github_actions"
 
@@ -13,16 +17,26 @@ updates:
       interval: "monthly"
     cooldown:
       default-days: 7
+    groups:
+      python:
+        patterns:
+          - "*"
     labels:
       - "lang: python"
       - "part: dependencies"
 
-  - package-ecosystem: "npm"
-    directory: "/js"
+  - package-ecosystem: "cargo"
+    directories:
+      - "/"
+      - "/rust"
     schedule:
       interval: "monthly"
     cooldown:
       default-days: 7
+    groups:
+      rust:
+        patterns:
+          - "*"
     labels:
-      - "lang: javascript"
+      - "lang: rust"
       - "part: dependencies"

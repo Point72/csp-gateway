@@ -1,8 +1,10 @@
 # Changes here will be overwritten by Copier
-_commit: 84508d6
+_commit: 13e2395
 _src_path: https://github.com/python-project-templates/base.git
+add_c_abi: false
 add_docs: false
-add_extension: js
+add_extension: rust
+add_pyodide: false
 add_wiki: true
 email: OpenSource@point72.com
 github: Point72
@@ -11,3 +13,4 @@ project_description: csp-gateway is a framework for building high-performance st
 project_name: csp gateway
 python_version_primary: '3.11'
 team: Point72, L.P.
+use_abi3: false

@@ -1,5 +1,4 @@
 import getpass
-import resource
 import socket
 import threading
 from datetime import UTC, datetime
@@ -10,6 +9,12 @@ try:
 except ImportError:
     # Hold and raise in model validator
     psutil = None
+
+try:
+    import resource
+except ImportError:
+    # Not available on Windows
+    resource = None
 
 import csp
 from csp import ts
@@ -127,8 +132,11 @@ class MountControls(GatewayModule):
                 stats["active_threads"] = threading.active_count()
 
                 # Get max threads from ulimit
-                _, hard_limit = resource.getrlimit(resource.RLIMIT_NPROC)
-                stats["max_threads"] = hard_limit if hard_limit != resource.RLIM_INFINITY else "unlimited"
+                if resource:
+                    _, hard_limit = resource.getrlimit(resource.RLIMIT_NPROC)
+                    stats["max_threads"] = hard_limit if hard_limit != resource.RLIM_INFINITY else "unlimited"
+                else:
+                    stats["max_threads"] = None
 
                 # Time information
                 stats["now"] = datetime.now(UTC)

@@ -17,7 +17,7 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.head_ref || github.run_id }}
+  group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -27,13 +27,55 @@ permissions:
 
 jobs:
   build:
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    name: build (${{ matrix.platform.name }}-${{ matrix.python.version }})
+    runs-on: ${{ matrix.platform.os }}
+    timeout-minutes: 45
 
     strategy:
       matrix:
-        os: [ubuntu-latest]
-        python-version: ["3.11", "3.14"]
+        platform:
+          - name: ubuntu-24.04
+            os: ubuntu-24.04
+          # No ubuntu-24.04-arm: csp publishes no Linux ARM64 wheel and fails to build from source there.
+          - name: macos-26
+            os: macos-26
+          - name: windows-2025
+            os: windows-2025
+        python:
+          - version: "3.11"
+            cibuildwheel: "cp311"
+            primary: true
+          - version: "3.12"
+            cibuildwheel: "cp312"
+            primary: false
+          - version: "3.13"
+            cibuildwheel: "cp313"
+            primary: false
+          - version: "3.14"
+            cibuildwheel: "cp314"
+            primary: false
+        # Tag releases build every version on every platform.
+        # Other runs build 3.11 everywhere, and 3.14 on Linux.
+        exclude:
+          - python:
+              version: ${{ startsWith(github.ref, 'refs/tags/v') && 'none' || '3.12' }}
+          - python:
+              version: ${{ startsWith(github.ref, 'refs/tags/v') && 'none' || '3.13' }}
+          - platform:
+              name: macos-26
+            python:
+              version: ${{ startsWith(github.ref, 'refs/tags/v') && 'none' || '3.14' }}
+          - platform:
+              name: windows-2025
+            python:
+              version: ${{ startsWith(github.ref, 'refs/tags/v') && 'none' || '3.14' }}
+        include:
+          - target: native
+            dist_path: dist
+
+
+    env:
+      CIBW_BUILD: "${{ matrix.python.cibuildwheel }}-*"
 
     steps:
       - name: Checkout
@@ -44,68 +86,118 @@ jobs:
       - name: Setup Python
         uses: actions-ext/python/setup@d8fa97566b70553350d6745e8b0a62db2e3c9cae
         with:
-          version: ${{ matrix.python-version }}
+          version: ${{ matrix.python.version }}
+
+      - name: Setup Rust
+        uses: actions-ext/rust/setup@af6343171cd1a86c4183da96de7eb96e15599662
 
       - name: Install dependencies
         run: make develop
+        if: matrix.target == 'native'
 
       - name: Lint
         run: make lint
-        if: matrix.os == 'ubuntu-latest'
+        if: matrix.target == 'native'
 
       - name: Checks
         run: make checks
-        if: matrix.os == 'ubuntu-latest'
+        if: matrix.platform.name == 'ubuntu-24.04'
 
       - name: Build
         run: make build
+        if: matrix.target == 'native'
 
       - name: Test
         run: |
           python -m playwright install --with-deps chromium
           make coverage
-        if: matrix.os == 'ubuntu-latest'
+        if: matrix.platform.name == 'ubuntu-24.04'
 
-      - name: Upload test results
+      - name: Build and test Pyodide wheel
+        run: make test-pyodide
+        if: matrix.target == 'pyodide'
+
+      - name: Upload test results (Python)
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
-          name: test-results-${{ matrix.os }}-${{ matrix.python-version }}
+          name: test-results-${{ matrix.platform.name }}-${{ matrix.python.version }}
           path: '**/junit.xml'
-        if: ${{ always() }}
+        if: always() && matrix.target == 'native'
 
       - name: Publish test results
         uses: EnricoMi/publish-unit-test-result-action@da5b7be67623cd59bbbd1a0ce4f022050a55605f  # v2.26.0
         with:
           files: '**/junit.xml'
-        if: matrix.os == 'ubuntu-latest'
+        if: matrix.platform.name == 'ubuntu-24.04'
 
       - name: Upload coverage
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5  # v7.1.1
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
+        if: matrix.target == 'native'
 
-      - name: Build distributions
-        run: make dist
-        if: matrix.os == 'ubuntu-latest'
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/share/swift
+          df -h /
+        shell: bash
+        if: matrix.target == 'native' && runner.os == 'Linux'
+
+      - name: Build distributions (Linux x86_64)
+        run: |
+          rm -rf dist
+          make dist-py-wheel
+          make dist-check
+        shell: bash
+        env:
+          CIBW_ARCHS_LINUX: native
+        if: matrix.platform.name == 'ubuntu-24.04'
+
+      - name: Build distributions (Linux ARM64)
+        run: |
+          rm -rf dist
+          make dist-py-wheel
+          make dist-check
+        shell: bash
+        env:
+          CIBW_ARCHS_LINUX: native
+        if: matrix.platform.name == 'ubuntu-24.04-arm'
+
+      - name: Build distributions (macOS/Windows)
+        run: |
+          rm -rf dist
+          make dist-py-wheel
+          make dist-check
+        shell: bash
+        env:
+          CIBW_ENVIRONMENT_MACOS: MACOSX_DEPLOYMENT_TARGET=11.0
+        if: matrix.target == 'native' && runner.os != 'Linux'
+
+      - name: Build source and client distributions
+        run: |
+          make dist-rs
+          make dist-py-sdist
+          make dist-py-client
+          make dist-check
+        if: matrix.platform.name == 'ubuntu-24.04' && matrix.python.primary
 
       - name: Test wheel
         uses: actions-ext/python/test-wheel@d8fa97566b70553350d6745e8b0a62db2e3c9cae
         with:
           module: csp_gateway
-        if: matrix.os == 'ubuntu-latest'
+        if: matrix.target == 'native' && runner.os == 'Linux'
 
       - name: Test source distribution
         uses: actions-ext/python/test-sdist@d8fa97566b70553350d6745e8b0a62db2e3c9cae
         with:
           module: csp_gateway
-        if: matrix.os == 'ubuntu-latest'
+        if: matrix.platform.name == 'ubuntu-24.04' && matrix.python.primary
 
       - name: Upload distributions
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
-          name: dist
-          path: dist
-        if: matrix.os == 'ubuntu-latest'
+          name: dist-${{ matrix.platform.name }}-${{ matrix.python.version }}
+          path: ${{ matrix.dist_path }}
 
   test:
     runs-on: ${{ matrix.os }}
@@ -113,8 +205,12 @@ jobs:
     needs: build
     strategy:
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        # windows-2025 is disabled: pytest hangs there.
+        os: [ubuntu-24.04, macos-26]  # , windows-2025]
         python-version: ["3.11"]
+        include:
+          - os: ubuntu-24.04
+            python-version: "3.14"
 
     steps:
       - name: Checkout
@@ -130,38 +226,39 @@ jobs:
       - name: Download wheels
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: dist
+          name: dist-${{ matrix.os }}-${{ matrix.python-version }}
 
       - name: Install wheels
         run: uv pip install `ls csp_gateway-*.whl`[develop] --target .
+        shell: bash
 
       - name: Test
         run: |
           python -m playwright install --with-deps chromium
-          make coverage
+          make coverage-py
 
       - name: Upload test results (Python)
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: test-results-${{ matrix.os }}-${{ matrix.python-version }}
           path: junit.xml
-        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.11'
+        if: matrix.os == 'ubuntu-24.04' && matrix.python-version == '3.11'
 
       - name: Publish Unit Test Results
         uses: EnricoMi/publish-unit-test-result-action@da5b7be67623cd59bbbd1a0ce4f022050a55605f # v2.26.0
         with:
           files: junit.xml
-        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.11'
+        if: matrix.os == 'ubuntu-24.04' && matrix.python-version == '3.11'
 
       - name: Upload coverage
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
-        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.11'
+        if: matrix.os == 'ubuntu-24.04' && matrix.python-version == '3.11'
 
       - name: Benchmark
         run: make benchmark-quick
-        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.11'
+        if: matrix.os == 'ubuntu-24.04' && matrix.python-version == '3.11'
 
   import:
     runs-on: ubuntu-latest
@@ -184,7 +281,7 @@ jobs:
       - name: Download wheels
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: dist
+          name: dist-ubuntu-24.04-3.11
 
       - name: Install wheels
         run: uv pip install `ls csp_gateway_${{ matrix.wheel }}-*.whl`
