@@ -1206,6 +1206,15 @@ class Channels(BaseModel, metaclass=ChannelsMetaclass):
             return result.get(indexer)
         return result
 
+    async def next_async(self, field: str, indexer: str | int | None = None, *, timeout=None) -> Any:
+        """Return the next channel value asynchronously, without holding a thread while waiting."""
+        self._check(field, self._last_requests, "last")
+        future = self._next_requests[field, None].push_tick()
+        result = await asyncio.wait_for(asyncio.shield(asyncio.wrap_future(future)), timeout=timeout)
+        if _has_indexer(indexer):
+            return result.get(indexer)
+        return result
+
     def state(self, field: str, indexer: str | int | None = None, *, timeout=None) -> Any:
         self._check(field, self._state_requests, "state", indexer=indexer)
 
