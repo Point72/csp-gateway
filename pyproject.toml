@@ -110,7 +110,7 @@ server = [
     "spaday-trees>=0.2.3",
     "spaday-webawesome>=0.4.0",
     "transports>=0.12",
-    "uvicorn>=0.28.1,<0.55",
+    "uvicorn>=0.28.1,<0.56",
     "uvloop; platform_system != 'Windows'",
     "websockets",
 ]
