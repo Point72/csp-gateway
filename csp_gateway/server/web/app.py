@@ -761,7 +761,9 @@ class GatewayWebApp:
             self.gateway._shutdown(user_initiated=True)
 
         signal.signal(signal.SIGTERM, _handle_uvicorn_exit)
-        signal.signal(signal.SIGUSR1, _handle_sigusr1_exit)
+        if hasattr(signal, "SIGUSR1"):
+            # Not available on Windows
+            signal.signal(signal.SIGUSR1, _handle_sigusr1_exit)
 
         try:
             self._uvicorn_server.run()
