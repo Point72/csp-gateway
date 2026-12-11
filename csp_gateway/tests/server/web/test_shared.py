@@ -414,6 +414,8 @@ def test_list_serializers_leave_class_schema_untouched():
 
 def test_list_fast_path_runs_and_chunks(monkeypatch):
     # More records than one chunk, with the unset fields changing midway, so runs split both ways.
+    # Runs are how pydantic-core is called where the native encoder is not.
+    monkeypatch.setattr(base, "_encode_native", None)
     monkeypatch.setattr(base, "_DUMP_CHUNK", 7)
     calls = []
     to_json = base._BoundSerializer.to_json

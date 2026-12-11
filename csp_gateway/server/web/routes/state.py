@@ -1,10 +1,15 @@
+from bisect import bisect_left
 from inspect import cleandoc
 from typing import Any, get_origin
 
 from fastapi import APIRouter, HTTPException, Request
+from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel
 
 from csp_gateway.server import ChannelSelection
+from csp_gateway.server.gateway.csp import state as state_module
+from csp_gateway.server.gateway.csp.channels import Channels
+from csp_gateway.server.gateway.csp.state import _EncodedRows
 from csp_gateway.utils import NoProviderException, Query, query_json
 
 from ..authorization import require
@@ -15,6 +20,38 @@ __all__ = (
     "add_state_available_channels",
     "add_state_routes",
 )
+
+
+def _state_response(channels: Any, field: str, key: Any, query: Query | None, batch_size: int, materialize: bool) -> Response:
+    """``prepare_response(channels.query(field, key, query=query), ...)``, from the state's encoded rows where it keeps them
+    (with the row cache on, for channels whose ``query`` is ``Channels.query``): only the rows not held yet are encoded."""
+    if not (state_module._USE_ROW_CACHE and getattr(type(channels), "query", None) is Channels.query):
+        rows = channels.query(field, query=query) if key is None else channels.query(field, key, query=query)
+    else:
+        # What Channels.query does, asking the state for encoded rows first
+        state = channels.state(field=field, indexer=key)
+        rows = state._query_encoded(query) if hasattr(state, "_query_encoded") else None
+        if rows is None:
+            rows = state.query(query) if state else []
+    if not isinstance(rows, _EncodedRows):
+        return prepare_response(rows, is_list_model=True, batch_size=batch_size, materialize=materialize)
+
+    snapshot, missing, records = rows
+    if materialize:
+        state_module._fill_rows(snapshot, missing, records)
+        return Response(content=snapshot.assemble(prefix=b"[", suffix=b"]"), media_type="application/json")
+
+    def encode():
+        yield b"["
+        filled = 0
+        for start in range(0, len(snapshot), batch_size):
+            end = bisect_left(missing, start + batch_size, filled)
+            state_module._fill_rows(snapshot, missing[filled:end], records[filled:end])
+            filled = end
+            yield snapshot.assemble(start, start + batch_size, b"," if start else b"")
+        yield b"]"
+
+    return StreamingResponse(encode(), media_type="application/json")
 
 
 def add_state_routes(
@@ -39,6 +76,7 @@ def add_state_routes(
     accumulation semantics are visible in the OpenAPI schema.
     """
     _validate_batch_size(batch_size)
+    state_module._serve_states()
     if model and get_origin(model) is list:
         list_model = model
     else:
@@ -65,14 +103,12 @@ def add_state_routes(
             """
             require(request, "read", channel or field)
             try:
-                res = request.app.gateway.channels.query(field, key, query=query)
+                return _state_response(request.app.gateway.channels, field, key, query, batch_size, materialize)
             except NoProviderException:
                 raise HTTPException(
                     status_code=404,
                     detail=f"State not found: {field}/{key}",
                 )
-
-            return prepare_response(res, is_list_model=True, batch_size=batch_size, materialize=materialize)
 
         api_router.get(
             f"/{field}/{{key:path}}",
@@ -121,14 +157,12 @@ def add_state_routes(
             """
             require(request, "read", channel or field)
             try:
-                res = request.app.gateway.channels.query(field, query=query)
+                return _state_response(request.app.gateway.channels, field, None, query, batch_size, materialize)
             except NoProviderException:
                 raise HTTPException(
                     status_code=404,
                     detail=f"State not found: {field}",
                 )
-
-            return prepare_response(res, is_list_model=True, batch_size=batch_size, materialize=materialize)
 
         api_router.get(
             f"/{field}",

@@ -68,6 +68,12 @@ _STATES = [StateType.DUCKDB, StateType.DEFAULT]
 _STRUCTS = [CspStruct, NonCspStruct]
 
 
+@pytest.fixture(autouse=True)
+def _duckdb_state(monkeypatch):
+    # These test DuckDBState; test_state_native.py tests NativeState against it
+    monkeypatch.setattr(state_module, "_USE_NATIVE_STATE", False)
+
+
 class DeepLeaf(GatewayStruct):
     x: int = 0
     y: str = "y"

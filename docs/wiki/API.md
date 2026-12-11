@@ -45,6 +45,7 @@ for serving a module on a different version.
 >
 > `lookup` has substantial memory overhead, as we cache a copy of every instance of every datum.
 > `GatewayModule` subclasses can disable it via the `classmethod` `omit_from_lookup`.
+> `csp_gateway.utils.struct.enable_weak_lookup()` instead resolves a struct only while something else, such as a state or the channel's last value, still holds it.
 
 ## State
 

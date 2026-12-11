@@ -74,6 +74,87 @@ def test_state_route_does_not_block_event_loop():
     assert [r["x"] for r in state_response[0].json()] == [1]
 
 
+@pytest.mark.parametrize("row_cache", [False, True])
+@pytest.mark.parametrize("shape", ["mock", "spec-mock", "duck", "subclass"])
+def test_state_route_asks_any_channels_object_for_its_query(shape, row_cache, monkeypatch):
+    """Whatever stands in for the gateway's channels (a mock, a duck-typed object, a subclass) answers through its own `query`."""
+    from types import SimpleNamespace
+    from unittest import mock
+
+    from fastapi import APIRouter, FastAPI
+    from fastapi.testclient import TestClient
+
+    from csp_gateway.server.gateway.csp import state as state_module
+    from csp_gateway.server.gateway.csp.channels import Channels
+    from csp_gateway.server.web.routes.state import add_state_routes
+
+    monkeypatch.setattr(state_module, "_USE_ROW_CACHE", row_cache)
+    records = [_Row(id="1", x=1)]
+    calls = []
+
+    def query(field, *args, **kwargs):
+        calls.append((field, args, kwargs))
+        return records
+
+    if shape == "duck":
+        channels = SimpleNamespace(query=query)
+    elif shape == "subclass":
+        channels = type("_Channels", (Channels,), {"query": staticmethod(query)})()
+    else:
+        channels = mock.MagicMock(spec=Channels) if shape == "spec-mock" else mock.MagicMock()
+        channels.query.side_effect = query
+    app = FastAPI()
+    app.gateway = SimpleNamespace(channels=channels)
+    router = APIRouter()
+    add_state_routes(router, field="records", model=_Row)
+    add_state_routes(router, field="basket", model=_Row, subroute_key=str)
+    app.include_router(router, prefix="/state")
+    client = TestClient(app, raise_server_exceptions=False)
+    for path in ("/state/records", "/state/basket/A"):
+        response = client.get(path)
+        assert response.status_code == 200
+        assert [r["x"] for r in response.json()] == [1]
+    assert calls == [("records", (), {"query": None}), ("basket", ("A",), {"query": None})]
+
+
+def test_state_route_answers_through_channels_query_without_the_row_cache(monkeypatch):
+    """With the row cache off, the route answers through `Channels.query`, as it always has."""
+    from types import SimpleNamespace
+
+    from fastapi import APIRouter, FastAPI
+    from fastapi.testclient import TestClient
+
+    from csp_gateway.server.gateway.csp import state as state_module
+    from csp_gateway.server.gateway.csp.channels import Channels
+    from csp_gateway.server.gateway.csp.state import State
+    from csp_gateway.server.web.routes.state import add_state_routes
+
+    monkeypatch.setattr(state_module, "_USE_ROW_CACHE", False)
+    state = State[_Row](keyby="x")
+    state.insert(_Row(id="1", x=1))
+
+    class _Channels(Channels):
+        def state(self, field, indexer=None, *, timeout=None):
+            return state
+
+    calls = []
+    original = Channels.query
+
+    def query(self, field, indexer=None, query=None):
+        calls.append((field, indexer))
+        return original(self, field, indexer, query=query)
+
+    monkeypatch.setattr(Channels, "query", query)
+    app = FastAPI()
+    app.gateway = SimpleNamespace(channels=_Channels())
+    router = APIRouter()
+    add_state_routes(router, field="records", model=_Row)
+    app.include_router(router, prefix="/state")
+    response = TestClient(app).get("/state/records")
+    assert [r["x"] for r in response.json()] == [1]
+    assert calls == [("records", None)]
+
+
 class _Fill(GatewayStruct):
     symbol: str = ""
     quantity: float = 0.0
