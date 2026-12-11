@@ -50,6 +50,7 @@ develop = [
     "hatch-rs>=0.6.1",
     "hatchling",
     "mdformat",
+    "mdformat-myst",
     "mdformat-tables>=1",
     "playwright",
     "pytest",
@@ -72,9 +73,9 @@ develop = [
     "pamela",
     "psutil",
     "python-multipart",
-    "pywin32;platform_system=='Windows'",
+    "pywin32; platform_system == 'Windows'",
     "sqlalchemy",
-    "uvloop;platform_system!='Windows'",
+    "uvloop; platform_system != 'Windows'",
     "watchdog",
     # client
     "aiohttp",
@@ -199,7 +200,7 @@ skip = "*win32 *arm64"
 branch = true
 omit = [
     "csp_gateway/server/middleware/hacks/*",
-    "csp_gateway/tests/integration/",
+    "csp_gateway/tests/integration/*",
 ]
 
 [tool.coverage.report]
