@@ -191,6 +191,10 @@ skip = "*i686* *musllinux*"
 environment = {PATH="$HOME/.cargo/bin:$PATH", CARGO_TERM_COLOR="always", MACOSX_DEPLOYMENT_TARGET="11.0"}
 archs = "arm64"
 
+[tool.cibuildwheel.windows]
+environment = {PATH="$UserProfile\\.cargo\bin;$PATH", CARGO_TERM_COLOR="always"}
+skip = "*win32 *arm64"
+
 [tool.coverage.run]
 branch = true
 omit = [
