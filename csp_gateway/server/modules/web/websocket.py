@@ -5,7 +5,6 @@ from typing import Any, TypeVar, get_args, get_origin
 from uuid import uuid4
 
 import csp
-import janus
 from csp import ts
 from csp.impl.genericpushadapter import GenericPushAdapter
 from pydantic import BaseModel, Field, PrivateAttr, TypeAdapter
@@ -48,8 +47,10 @@ class MountWebSocketRoutes(GatewayModule):
     _connect_events: dict[tuple[str, Any], GenericPushAdapter] = PrivateAttr(default_factory=dict)
     _disconnect_events: dict[tuple[str, Any], GenericPushAdapter] = PrivateAttr(default_factory=dict)
     _subscriptions: dict[str, set[tuple[str, Any]]] = PrivateAttr(default_factory=dict)
-    _queue: janus.Queue | None = PrivateAttr(None)
-    _task: asyncio.Task | None = PrivateAttr(None)
+    # Event loop state: each connection's outbound messages, and who receives each channel
+    _outboxes: dict[str, asyncio.Queue] = PrivateAttr(default_factory=dict)
+    _subscribers: dict[tuple[str, Any], dict[str, asyncio.Queue]] = PrivateAttr(default_factory=dict)
+    _loop: asyncio.AbstractEventLoop | None = PrivateAttr(None)
     _app: Any = PrivateAttr(None)
 
     def connect(self, channels: GatewayChannels) -> None:
@@ -94,6 +95,7 @@ class MountWebSocketRoutes(GatewayModule):
 
                 # add to tracking
                 self._supported_channels[channel_and_key] = (is_list_model, ts_type)
+                self._subscribers[channel_and_key] = {}
 
                 # add generic push for connects
                 self._connect_events[channel_and_key] = GenericPushAdapter(tuple[str, WebSocket], name=f"connect_{name}")
@@ -112,6 +114,7 @@ class MountWebSocketRoutes(GatewayModule):
 
         heartbeat_key = ("heartbeat", None)
         self._supported_channels[heartbeat_key] = (False, None)
+        self._subscribers[heartbeat_key] = {}
         self._connect_events[heartbeat_key] = GenericPushAdapter(tuple[str, WebSocket], name="connect_heartbeat")
         self._disconnect_events[heartbeat_key] = GenericPushAdapter(tuple[str, WebSocket], name="disconnect_heartbeat")
         self.handle_heartbeat_connection(
@@ -119,35 +122,39 @@ class MountWebSocketRoutes(GatewayModule):
             disconnect=self._disconnect_events[heartbeat_key].out(),
         )
 
-    def start_app(self):
-        """Start the app, needs to be called with event loop from main thread running."""
-        if self._queue is None:
-            self._queue = janus.Queue()
-            self._task = asyncio.create_task(self.process_queue())
+    def _publish(self, channel_and_key: tuple[str, Any], message: str) -> None:
+        """Hand one message to the event loop for every subscriber of a channel. Called from the csp engine thread."""
+        try:
+            self._loop.call_soon_threadsafe(self._fan_out, channel_and_key, message)
+        except RuntimeError:
+            # The event loop closed before the engine saw its subscribers disconnect
+            log.debug(f"Dropped websocket message for {channel_and_key}, the event loop is closed")
 
-    async def process_queue(self):
+    def _fan_out(self, channel_and_key: tuple[str, Any], message: str) -> None:
+        for outbox in self._subscribers[channel_and_key].values():
+            outbox.put_nowait(message)
+
+    async def _send_loop(self, uuid: str, websocket: WebSocket, outbox: asyncio.Queue) -> None:
+        """Write one connection's messages, so a slow client delays only itself."""
         while True:
+            message = await outbox.get()
             try:
-                uuid, websocket, message = await asyncio.wait_for(self._queue.async_q.get(), timeout=3.0)
-                if uuid in self._subscriptions:
-                    try:
-                        # Apply auth filtering if configured
-                        filtered_message = await self._apply_auth_filter(message, websocket)
-                        if filtered_message is None:
-                            # All data filtered out, skip sending
-                            continue
+                # Apply auth filtering if configured
+                filtered_message = await self._apply_auth_filter(message, websocket)
+                if filtered_message is None:
+                    # All data filtered out, skip sending
+                    continue
 
-                        if self.debug:
-                            await websocket.send_text(filtered_message)
-                        else:
-                            await self.try_send_text(websocket, filtered_message)
-                    except (ClientDisconnected, WebSocketDisconnect, asyncio.CancelledError) as e:
-                        log.debug(f"Writing to client with {uuid = } disconnected with error {e = }")
-                        self.disconnect_websocket(websocket, uuid)
-            except TimeoutError:
-                log.debug("No data to submit via websockets, retrying...")
+                if self.debug:
+                    await websocket.send_text(filtered_message)
+                else:
+                    await self.try_send_text(websocket, filtered_message)
+            except (ClientDisconnected, WebSocketDisconnect) as e:
+                log.debug(f"Writing to client with {uuid = } disconnected with error {e = }")
+                self.disconnect_websocket(websocket, uuid)
+                return
             except Exception:
-                log.exception("Something bad happened during queue processing")
+                log.exception("Something bad happened while writing to a websocket")
 
     async def _apply_auth_filter(self, message: str, websocket) -> str | None:
         """Apply auth filter middleware if configured."""
@@ -179,9 +186,8 @@ class MountWebSocketRoutes(GatewayModule):
 
         if csp.ticked(a_send_ping):
             csp.schedule_alarm(a_send_ping, timedelta(seconds=self.ping_time_s), True)
-            response = '{"channel": "heartbeat", "data": "PING"}'
-            for uuid, websocket in s_connections.items():
-                self._queue.sync_q.put((uuid, websocket, response))
+            if s_connections:
+                self._publish(("heartbeat", None), '{"channel": "heartbeat", "data": "PING"}')
 
     @csp.node
     def handle_websocket_connection(
@@ -224,8 +230,7 @@ class MountWebSocketRoutes(GatewayModule):
                 f"{key_json_fragment}"
                 f'"data":{prepare_response(data, is_list_model=is_list_model, is_dict_basket=False, wrap_in_response=False)}}}'
             )
-            for uuid, websocket in s_connections.items():
-                self._queue.sync_q.put((uuid, websocket, response))
+            self._publish(channel_and_key, response)
 
     async def try_send_text(self, websocket: WebSocket, resp: str):
         try:
@@ -239,6 +244,7 @@ class MountWebSocketRoutes(GatewayModule):
             # add to subscriptions list
 
             self._subscriptions[uuid].add(channel_and_key)
+            self._subscribers[channel_and_key][uuid] = self._outboxes[uuid]
 
             # push tick to csp
             self._connect_events[channel_and_key].push_tick((uuid, websocket))
@@ -246,6 +252,7 @@ class MountWebSocketRoutes(GatewayModule):
         elif action == "unsubscribe" and channel_and_key in self._subscriptions[uuid]:
             # remove from subscriptions list
             self._subscriptions[uuid].discard(channel_and_key)
+            self._subscribers[channel_and_key].pop(uuid, None)
 
             # push tick to csp
             self._disconnect_events[channel_and_key].push_tick((uuid, websocket))
@@ -368,22 +375,27 @@ class MountWebSocketRoutes(GatewayModule):
 
     def disconnect_websocket(self, websocket: WebSocket, uuid: str):
         for subscription in self._subscriptions.get(uuid, set()):
+            self._subscribers[subscription].pop(uuid, None)
             self._disconnect_events[subscription].push_tick((uuid, websocket))
 
         # remove from dict
         self._subscriptions.pop(uuid, None)
+        self._outboxes.pop(uuid, None)
 
     async def websocket_handler(self, websocket: WebSocket):
         if not self._app.gateway.running:
             # Subscriptions made now would be dropped before the graph runs; 1013 asks the client to retry later
             await websocket.close(code=1013, reason="The csp graph is not running")
             return
-        self.start_app()
+        self._loop = asyncio.get_running_loop()
+        sender = None
         try:
             # connect to websocket
             await websocket.accept()
             uuid = str(uuid4())
             self._subscriptions[uuid] = set()
+            outbox = self._outboxes[uuid] = asyncio.Queue()
+            sender = asyncio.create_task(self._send_loop(uuid, websocket, outbox))
             log.debug(f"Client with {uuid = } connected")
             while True:
                 try:
@@ -404,6 +416,8 @@ class MountWebSocketRoutes(GatewayModule):
 
         finally:
             self.disconnect_websocket(websocket, uuid)
+            if sender is not None:
+                sender.cancel()
 
     def rest(self, app: GatewayWebApp) -> None:
         # Store app reference for auth filtering

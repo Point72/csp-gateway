@@ -65,6 +65,9 @@ class _Channels:
     def next(self, field: str, key: Any = None):
         return self.last(field, key or None)
 
+    async def next_async(self, field: Any, key: Any = None):
+        return await asyncio.to_thread(self.next, field, key)
+
     def send(self, field: Any, value: Any, key: Any = None) -> None:
         self._park()
         self.sent.append(value)

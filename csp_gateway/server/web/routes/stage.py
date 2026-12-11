@@ -15,10 +15,11 @@ from fastapi.responses import Response
 from pydantic import BaseModel
 
 from csp_gateway.utils import NoProviderException
-from csp_gateway.utils.struct.base import claim_lookup, incoming, type_adapter_for
+from csp_gateway.utils.struct.base import claim_lookup, incoming
 
 from ..authorization import require
 from ..utils import get_default_responses
+from .shared import _dump_records
 
 log = logging.getLogger(__name__)
 
@@ -30,11 +31,9 @@ __all__ = (
 
 def _serialize_staging_result(result: dict[str, list]) -> Response:
     """Serialize a staging result dict (staging_id -> list of structs) to JSON Response."""
-    serialized = {}
-    for sid, items in result.items():
-        serialized[sid] = [json.loads(type_adapter_for(item).dump_json(item)) for item in items]
+    content = b",".join(json.dumps(sid).encode() + b":" + _dump_records(items) for sid, items in result.items())
     return Response(
-        content=json.dumps(serialized),
+        content=b"{" + content + b"}",
         media_type="application/json",
     )
 

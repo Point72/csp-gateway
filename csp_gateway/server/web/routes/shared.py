@@ -1,4 +1,3 @@
-import asyncio
 from typing import Any, get_args, get_origin
 
 from fastapi.responses import Response, StreamingResponse
@@ -138,5 +137,5 @@ def _dump_records(res: list) -> bytes:
 
 
 async def get_next_tick(gateway, field, key=""):
-    """Need to do some fanciness so that a `next` call doesnt block the webserver"""
-    return await asyncio.get_event_loop().run_in_executor(None, gateway.channels.next, field, key)
+    """Wait for the next tick on the event loop, so a `next` call doesnt block the webserver or hold a thread"""
+    return await gateway.channels.next_async(field, key)

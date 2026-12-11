@@ -28,7 +28,6 @@ SERVER_OPTIONAL_IMPORTS = frozenset(
         "fastapi",
         "httpx2",
         "hydra",
-        "janus",
         "meteorjson",
         "perspective",
         "pyarrow",
