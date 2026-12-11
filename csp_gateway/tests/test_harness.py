@@ -1,3 +1,4 @@
+import inspect
 from datetime import datetime, timedelta
 
 import csp
@@ -341,3 +342,16 @@ def test_assert_ticked_values():
         channels=MyGatewayChannels(),
     )
     csp.run(gateway.graph, starttime=datetime(2020, 1, 1), endtime=timedelta(5))
+
+
+def test_failed_assertion_reports_the_test_line(capsys):
+    h = GatewayTestHarness(test_channels=[MyGatewayChannels.my_channel])
+    h.delay(timedelta(seconds=1))
+    h.assert_ticked(MyGatewayChannels.my_channel)
+    expected_line = inspect.currentframe().f_lineno - 1
+
+    gateway = MyGateway(modules=[h], channels=MyGatewayChannels())
+    with pytest.raises(AssertionError):
+        csp.run(gateway.graph, starttime=datetime(2020, 1, 1), endtime=timedelta(seconds=2))
+
+    assert f"Assertion failed in test at {__file__}:{expected_line}" in capsys.readouterr().out

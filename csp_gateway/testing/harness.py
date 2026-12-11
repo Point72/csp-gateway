@@ -1,6 +1,6 @@
+import sys
 from collections.abc import Callable, Sequence
 from datetime import datetime, timedelta
-from inspect import getframeinfo, stack
 from logging import getLogger
 from pprint import pprint
 from typing import (
@@ -66,9 +66,10 @@ class BaseGatewayTestEvent(BaseModel):
         # GatewayTestHarness are themselves called.
         if self.track_stack:
             try:
-                caller = getframeinfo(stack()[2][0])
-                self._lineno = caller.lineno
-                self._filename = caller.filename
+                # inspect.stack() reads source context for every frame on the stack, which dominates test runtime
+                caller = sys._getframe(2)
+                self._lineno = caller.f_lineno
+                self._filename = caller.f_code.co_filename
             except Exception as e:  # noqa: BLE001 -- best-effort caller introspection for test diagnostics
                 logger.debug("Could not determine caller location for test harness event: %s", e)
 
