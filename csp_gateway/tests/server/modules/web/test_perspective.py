@@ -1,6 +1,11 @@
 import json
+import logging
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, date, datetime, timedelta
 from enum import Enum, auto
+from types import SimpleNamespace
 from typing import Annotated
 from unittest.mock import MagicMock
 
@@ -8,10 +13,14 @@ import csp
 import numpy as np
 import polars as pl
 import pytest
+import uvicorn
 from csp import ts
 from csp.typing import Numpy1DArray
+from fastapi import APIRouter, FastAPI
+from fastapi.testclient import TestClient
 from perspective import Server
 from pydantic import BaseModel, ConfigDict, Field
+from websockets.sync.client import connect
 
 from csp_gateway import (
     Gateway,
@@ -793,6 +802,110 @@ def test_tables_unified_api():
     assert table_len("test_channel_limited") == 3
     # limit_channel has limit=5
     assert table_len("limit_channel") == 5
+
+
+class _ParkedSessions:
+    """A Perspective server whose sessions park each request until released, then reply to it."""
+
+    def __init__(self):
+        self.entered = []
+        self.release = threading.Event()
+        self.closed = threading.Event()
+
+    def new_session(self, send):
+        sessions = self
+
+        class Session:
+            def handle_request(self, message):
+                sessions.entered.append(message)
+                assert sessions.release.wait(timeout=10), "perspective request was never released"
+                send(b"reply to " + message)
+
+            def close(self):
+                sessions.closed.set()
+
+        return Session()
+
+    def wait_entered(self, count, timeout=2):
+        deadline = time.monotonic() + timeout
+        while len(self.entered) < count and time.monotonic() < deadline:
+            time.sleep(0.01)
+        return len(self.entered) >= count
+
+
+def _perspective_app(server):
+    module = MountPerspectiveTables()
+    module._server = server
+    router = APIRouter()
+    module.rest(SimpleNamespace(gateway=SimpleNamespace(channels=SimpleNamespace(_null_ts=[])), get_router=lambda kind, version=None: router))
+    app = FastAPI()
+    app.include_router(router)
+
+    @app.get("/ping")
+    async def ping():
+        return "pong"
+
+    return app
+
+
+def test_websocket_request_does_not_block_event_loop():
+    server = _ParkedSessions()
+    with (
+        TestClient(_perspective_app(server)) as client,
+        client.websocket_connect("/perspective") as websocket,
+        ThreadPoolExecutor(max_workers=1) as executor,
+    ):
+        websocket.send_bytes(b"view")
+        try:
+            assert server.wait_entered(1), "perspective never received the request"
+            assert executor.submit(client.get, "/ping").result(timeout=2).json() == "pong"
+        finally:
+            server.release.set()
+        assert websocket.receive_bytes() == b"reply to view"
+
+
+def test_websocket_requests_are_handled_one_at_a_time():
+    server = _ParkedSessions()
+    with (
+        TestClient(_perspective_app(server)) as client,
+        client.websocket_connect("/perspective") as first,
+        client.websocket_connect("/perspective") as second,
+    ):
+        first.send_bytes(b"first")
+        try:
+            assert server.wait_entered(1), "perspective never received the first request"
+            second.send_bytes(b"second")
+            # A second client's query waits for the first rather than competing with it (and with table updates)
+            assert not server.wait_entered(2, timeout=0.5)
+        finally:
+            server.release.set()
+        assert first.receive_bytes() == b"reply to first"
+        assert second.receive_bytes() == b"reply to second"
+
+
+def test_client_leaving_mid_request_is_closed_cleanly(free_port, caplog):
+    server = _ParkedSessions()
+    web = uvicorn.Server(uvicorn.Config(_perspective_app(server), host="127.0.0.1", port=free_port, log_level="error"))
+    thread = threading.Thread(target=web.run, daemon=True)
+    thread.start()
+    try:
+        deadline = time.monotonic() + 30
+        while not web.started:
+            assert time.monotonic() < deadline, "webserver never started"
+            time.sleep(0.05)
+        with caplog.at_level(logging.ERROR):
+            with connect(f"ws://127.0.0.1:{free_port}/perspective") as websocket:
+                websocket.send(b"view")
+                assert server.wait_entered(1), "perspective never received the request"
+            # The reply now goes to a client that has already left
+            server.release.set()
+            assert server.closed.wait(timeout=5), "session was never closed"
+            time.sleep(0.2)
+        assert not [record for record in caplog.records if record.levelno >= logging.ERROR]
+    finally:
+        server.release.set()
+        web.should_exit = True
+        thread.join(timeout=10)
 
 
 class TestLayoutMigration:

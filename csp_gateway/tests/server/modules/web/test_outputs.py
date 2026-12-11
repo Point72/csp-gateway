@@ -180,6 +180,15 @@ class TestOutputsApi:
         assert client.get("/outputs").status_code == 200
         assert client.get("/outputs/run/app.log").status_code == 200
 
+    def test_download_is_sized_and_serves_ranges(self, client, outputs_dir):
+        content = (outputs_dir / "run" / "app.log").read_bytes()
+        full = client.get("/outputs/run/app.log")
+        assert full.headers["content-length"] == str(len(content))
+        assert full.content == content
+        tail = client.get("/outputs/run/app.log", headers={"Range": "bytes=-9"})
+        assert tail.status_code == 206
+        assert tail.content == b"line 999\n"
+
 
 class TestSpadayViewer:
     """The spaday provider gets the in-page viewer instead of the link that navigated away."""
