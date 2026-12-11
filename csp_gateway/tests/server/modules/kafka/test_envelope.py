@@ -8,7 +8,7 @@ path still reads it back through that mapper to recover ``csp_timestamp`` for
 
 from datetime import datetime
 
-import orjson
+import meteorjson
 
 from csp_gateway.server.modules.kafka.kafka import (
     _ENVELOPE_ENCODING_FIELD,
@@ -24,7 +24,7 @@ EPOCH_MILLIS = 1577836801000
 
 
 def test_encodes_the_two_wire_fields():
-    assert orjson.loads(_encode_envelope(ENCODING, TIMESTAMP)) == {
+    assert meteorjson.loads(_encode_envelope(ENCODING, TIMESTAMP)) == {
         _ENVELOPE_ENCODING_FIELD: ENCODING,
         _ENVELOPE_TIMESTAMP_FIELD: EPOCH_MILLIS,
     }
@@ -32,7 +32,7 @@ def test_encodes_the_two_wire_fields():
 
 def test_timestamp_is_epoch_millis_not_a_string():
     # A string here would still round trip through _decode_envelope but would fail csp's parser.
-    assert isinstance(orjson.loads(_encode_envelope(ENCODING, TIMESTAMP))[_ENVELOPE_TIMESTAMP_FIELD], int)
+    assert isinstance(meteorjson.loads(_encode_envelope(ENCODING, TIMESTAMP))[_ENVELOPE_TIMESTAMP_FIELD], int)
 
 
 def test_round_trips():
@@ -42,17 +42,17 @@ def test_round_trips():
 
 
 def test_decodes_what_csps_mapper_would_produce():
-    message = orjson.dumps({_ENVELOPE_ENCODING_FIELD: ENCODING, _ENVELOPE_TIMESTAMP_FIELD: EPOCH_MILLIS}).decode()
+    message = meteorjson.dumps({_ENVELOPE_ENCODING_FIELD: ENCODING, _ENVELOPE_TIMESTAMP_FIELD: EPOCH_MILLIS}).decode()
     cycle = _decode_envelope(message)
     assert cycle.encoding == ENCODING
     assert cycle.csp_timestamp == TIMESTAMP
 
 
 def test_decodes_a_message_without_a_timestamp():
-    message = orjson.dumps({_ENVELOPE_ENCODING_FIELD: ENCODING}).decode()
+    message = meteorjson.dumps({_ENVELOPE_ENCODING_FIELD: ENCODING}).decode()
     assert _decode_envelope(message).csp_timestamp is None
 
 
 def test_encoding_is_nested_as_a_string_not_inlined():
     # The payload is opaque to the envelope; inlining it would collide with the envelope's own keys.
-    assert orjson.loads(_encode_envelope('{"csp_timestamp":"collide"}', TIMESTAMP))[_ENVELOPE_TIMESTAMP_FIELD] == EPOCH_MILLIS
+    assert meteorjson.loads(_encode_envelope('{"csp_timestamp":"collide"}', TIMESTAMP))[_ENVELOPE_TIMESTAMP_FIELD] == EPOCH_MILLIS

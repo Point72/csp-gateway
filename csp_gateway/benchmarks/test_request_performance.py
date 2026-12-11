@@ -19,7 +19,7 @@ from urllib.parse import urlsplit
 
 import csp
 import httpx2
-import orjson
+import meteorjson
 import psutil
 import pytest
 import uvicorn
@@ -134,7 +134,7 @@ def test_send_with_concurrent_last(benchmark, count):
         {"id": f"row-{index}", "timestamp": "2026-01-01T00:00:00", "x": index, "price": 1.5, "label": "record", "active": True}
         for index in range(count)
     ]
-    payload = orjson.dumps(records)
+    payload = meteorjson.dumps(records)
     latencies = []
     completed = []
     worst_latencies = []
@@ -274,7 +274,7 @@ async def test_batched_state_response_matches_wire_bytes(rows, batch_rows):
     chunks = [chunk async for chunk in response.body_iterator]
     assert b"".join(chunks) == prepare_response(records, is_list_model=True).body
     for chunk in chunks[1:-1]:
-        decoded = orjson.loads(b"[" + chunk.lstrip(b",") + b"]")
+        decoded = meteorjson.loads(b"[" + chunk.lstrip(b",") + b"]")
         assert 1 <= len(decoded) <= batch_rows
     assert response.media_type == "application/json"
 
@@ -1196,7 +1196,7 @@ def test_changing_bulk_state_fixture():
         while True:
             response = client.get("/state/bulk")
             assert response.status_code == 200
-            records = orjson.loads(response.content)
+            records = meteorjson.loads(response.content)
             assert len(records) == 1000
             assert {record["id"] for record in records} == {f"bulk-{index}" for index in range(1000)}
             newest = max(record["price"] - 1.5 for record in records)
@@ -1228,7 +1228,7 @@ def test_last_with_steady_updates(benchmark, update_hz, cpu_work_ms, rows):
     duration = 1.0 if benchmark.disabled else 10.0
     profile_stages = os.environ.get("CSP_GATEWAY_BENCHMARK_STAGES") == "1"
     rounds = []
-    expected = orjson.dumps(
+    expected = meteorjson.dumps(
         [
             {"id": f"row-{index}", "timestamp": "2026-01-01T00:00:00", "x": index, "price": 1.5, "label": "record", "active": True}
             for index in range(rows)
@@ -1326,7 +1326,7 @@ def test_mixed_state_and_last(benchmark, cpu_work_ms, bulk_limit, queue_limit, q
     expected_last = b'[{"id":"row-0","timestamp":"2026-01-01T00:00:00","x":0,"price":1.5,"label":"record","active":true}]'
 
     def validate_bulk(content):
-        records = orjson.loads(content)
+        records = meteorjson.loads(content)
         assert len(records) == bulk_rows
         newest = 0.0
         for index, record in enumerate(sorted(records, key=lambda record: record["x"])):

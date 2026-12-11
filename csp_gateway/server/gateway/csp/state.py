@@ -14,8 +14,8 @@ from typing import Any
 import csp
 import duckdb
 import duckdb.sqltypes
+import meteorjson
 import numpy
-import orjson
 import pyarrow
 from atomic_counter import Counter
 from ccflow.enums import BaseEnum as CoreBaseEnum, Enum as CoreEnum
@@ -264,7 +264,7 @@ class DuckDBState:
         self._col_name = "state"
         # Store the schema
         self._schema = schema
-        self._schema_str = orjson.dumps(self._schema).decode()
+        self._schema_str = meteorjson.dumps(self._schema).decode()
         # NOTE: Each state operates on its own cursor of a single process-wide DuckDB instance (see
         #  _get_duckdb_cursor). We use a per-state cursor -- rather than one shared connection object --
         #  because DuckDB's Python API raises on pending/unfinished query results when a single

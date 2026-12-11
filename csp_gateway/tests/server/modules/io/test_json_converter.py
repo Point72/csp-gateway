@@ -3,8 +3,8 @@ from enum import Enum, IntEnum
 from typing import Annotated, Any
 
 import csp
+import meteorjson
 import numpy as np
-import orjson
 import pytest
 from csp import ts
 from pydantic import GetPydanticSchema, PrivateAttr
@@ -380,7 +380,7 @@ def test_json_snapshot():
     target = '{"my_channel":{"id":"9","timestamp":"2020-01-01T00:00:00+00:00","foo":3.0,"my_flag":true},"my_list_channel":[{"id":"9","timestamp":"2020-01-01T00:00:00+00:00","foo":4.0,"my_flag":true},{"id":"9","timestamp":"2020-01-01T00:00:00+00:00","foo":5.0,"my_flag":true}],"my_enum_basket":{"ONE":{"id":"9","timestamp":"2020-01-01T00:00:00+00:00","foo":6.0,"my_flag":true},"TWO":{"id":"9","timestamp":"2020-01-01T00:00:00+00:00","foo":7.0,"my_flag":true}},"my_str_basket":{"key1":{"id":"9","timestamp":"2020-01-01T00:00:00+00:00","foo":8.0,"my_flag":true},"key2":{"id":"9","timestamp":"2020-01-01T00:00:00+00:00","foo":9.0,"my_flag":true}},"my_enum_basket_list":{"ONE":[{"id":"9","timestamp":"2020-01-01T00:00:00+00:00","foo":10.0,"my_flag":true},{"id":"9","timestamp":"2020-01-01T00:00:00+00:00","foo":11.0,"my_flag":true}]},"csp_engine_timestamp":"2020-01-01T00:00:00+00:00"}'
     target = target.replace("+00:00", "")
     print(model.model_dump_json())
-    assert orjson.loads(model.model_dump_json()) == orjson.loads(target)
+    assert meteorjson.loads(model.model_dump_json()) == meteorjson.loads(target)
 
 
 # NOTE: This test relies on the format of the json encoding to not change
@@ -806,4 +806,4 @@ class _StringEnum(str, Enum):
 )
 def test_convert_orjson_compatible_wire_values(value, expected):
     converted = _convert_orjson_compatible(value)
-    assert orjson.dumps(converted, option=orjson.OPT_SERIALIZE_NUMPY) == expected
+    assert meteorjson.dumps(converted, option=meteorjson.OPT_SERIALIZE_NUMPY) == expected

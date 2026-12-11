@@ -4,7 +4,7 @@ from datetime import UTC, timezone
 from enum import Enum
 from typing import ClassVar
 
-import orjson
+import meteorjson
 from pydantic import BaseModel
 from typing_extensions import override
 
@@ -146,7 +146,7 @@ class MonitoringBase(GatewayStruct):
         Returns:
             The flattened object.
         """
-        self.tag_str = orjson.dumps(self.tags).decode()
+        self.tag_str = meteorjson.dumps(self.tags).decode()
         return super().psp_flatten(custom_jsonifier)
 
 

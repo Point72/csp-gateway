@@ -1,8 +1,8 @@
 from datetime import UTC, datetime, timedelta
 
 import csp
+import meteorjson
 import numpy as np
-import orjson
 from csp import ts
 
 from csp_gateway import Gateway, GatewayChannels, GatewayModule, GatewayStruct
@@ -34,7 +34,7 @@ def _assert_equal(exp):
 def _write_to_jsonl(list_of_dicts, file):
     with open(file, "w") as test_file:
         for val in list_of_dicts:
-            json_str = orjson.dumps(val, option=orjson.OPT_NAIVE_UTC | orjson.OPT_SERIALIZE_NUMPY).decode()
+            json_str = meteorjson.dumps(val, option=meteorjson.OPT_NAIVE_UTC | meteorjson.OPT_SERIALIZE_NUMPY).decode()
             test_file.write(json_str)
             test_file.write("\n")
 

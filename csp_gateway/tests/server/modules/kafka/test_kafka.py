@@ -4,8 +4,8 @@ from typing import Any
 from unittest import mock
 
 import csp
+import meteorjson
 import numpy as np
-import orjson
 import pytest
 from csp import ts
 from csp.adapters.kafka import KafkaStartOffset as KafkaStartOffsetCsp
@@ -104,9 +104,9 @@ def test_prefix_subscriptions_filter_keys_before_deserializing(mock_object, enco
         assert kwargs["key"] is None
         assert kwargs["field_map"] == {"": "encoding"}
         assert kwargs["meta_field_map"] == {"key": "key"}
-        encoding = orjson.dumps({"foo": 1.0, "time": 0}).decode()
+        encoding = meteorjson.dumps({"foo": 1.0, "time": 0}).decode()
         if encoding_with_engine_timestamps:
-            encoding = orjson.dumps({"encoding": encoding, "csp_timestamp": int(start.timestamp() * 1000)}).decode()
+            encoding = meteorjson.dumps({"encoding": encoding, "csp_timestamp": int(start.timestamp() * 1000)}).decode()
         return csp.curve(
             kwargs["ts_type"],
             [
@@ -157,7 +157,7 @@ def test_explicit_key_list_replays_at_engine_timestamps(mock_object):
         assert kwargs["msg_mapper"].properties["datetime_type"] == "UINT64_MILLIS"
         delay, value = {"ingest:tenant-a": (3, 3.0), "ingest:tenant-b": (1, 1.0)}[key]
         timestamp = start + timedelta(seconds=delay)
-        envelope = kwargs["ts_type"](encoding=orjson.dumps({"foo": value, "time": 0}).decode(), csp_timestamp=timestamp)
+        envelope = kwargs["ts_type"](encoding=meteorjson.dumps({"foo": value, "time": 0}).decode(), csp_timestamp=timestamp)
         return csp.curve(kwargs["ts_type"], [(timestamp, envelope)])
 
     mock_object.return_value.subscribe.side_effect = subscribe
@@ -206,7 +206,7 @@ def test_explicit_key_list_accepts_raw_encodings(mock_object):
         assert kwargs["ts_type"] is str
         assert kwargs["tick_timestamp_from_field"] is None
         value = float(len(keys))
-        return csp.curve(str, [(start + timedelta(seconds=len(keys)), orjson.dumps({"foo": value, "time": 0}).decode())])
+        return csp.curve(str, [(start + timedelta(seconds=len(keys)), meteorjson.dumps({"foo": value, "time": 0}).decode())])
 
     mock_object.return_value.subscribe.side_effect = subscribe
     reader = ReadWriteKafka(
@@ -298,7 +298,7 @@ def test_kafka_publish_elements_list_channel(
     raw_messages = [line.partition("val_check:")[2] for line in printed.splitlines() if "val_check:" in line]
     assert all((_ENVELOPE_TIMESTAMP_FIELD in message) is encoding_with_engine_timestamps for message in raw_messages)
 
-    messages = [orjson.loads(value) for value in _published_encoding_list(printed)]
+    messages = [meteorjson.loads(value) for value in _published_encoding_list(printed)]
     if publish_elements is True:
         assert [message["foo"] for message in messages] == [1.0, 2.0]
     else:
@@ -332,7 +332,7 @@ def test_kafka_publish_elements_processor_receives_each_element(mock_object, cap
         endtime=timedelta(seconds=1),
     )
 
-    messages = [orjson.loads(value) for value in _published_encoding_list(capsys.readouterr().out)]
+    messages = [meteorjson.loads(value) for value in _published_encoding_list(capsys.readouterr().out)]
     assert [message["foo"] for message in messages] == [7.0, 7.0]
 
 
@@ -361,7 +361,7 @@ def test_kafka_publish_elements_scalar_channel_is_unchanged(mock_object, capsys)
         endtime=timedelta(seconds=1),
     )
 
-    messages = [orjson.loads(value) for value in _published_encoding_list(capsys.readouterr().out)]
+    messages = [meteorjson.loads(value) for value in _published_encoding_list(capsys.readouterr().out)]
     assert [message["foo"] for message in messages] == [1.0]
 
 
@@ -578,13 +578,13 @@ def test_kafka_read_write_write(mock_object):
 
     def mock_subscribe(*a, **kw):
         if kw["topic"] == "kafka_topic1" and kw["key"] == "kafka_key":
-            encoding = orjson.dumps({"foo": 9.1}).decode()
+            encoding = meteorjson.dumps({"foo": 9.1}).decode()
             return csp.const(_adapter_payload(kw, encoding))
         elif kw["topic"] == "kafka_topic1" and kw["key"] == "kafka_key2":
-            encoding = orjson.dumps([{"foo": 0.1}, {"my_flag": False}]).decode()
+            encoding = meteorjson.dumps([{"foo": 0.1}, {"my_flag": False}]).decode()
             return csp.const(_adapter_payload(kw, encoding), timedelta(seconds=1))
         elif kw["topic"] == "kafka_topic2" and kw["key"] == "kafka_key":
-            encoding = orjson.dumps({"arr": [7.2, -1001.3]}).decode()
+            encoding = meteorjson.dumps({"arr": [7.2, -1001.3]}).decode()
             return csp.const(_adapter_payload(kw, encoding), timedelta(seconds=1))
         else:
             raise ValueError("This should never be hit")
@@ -632,10 +632,10 @@ def test_kafka_read_write_write_overwrite_id_timestamp(mock_object, use_struct_i
 
     def mock_subscribe(*a, **kw):
         if kw["topic"] == "kafka_topic1" and kw["key"] == "kafka_key":
-            encoding = orjson.dumps({"foo": 9.1, "id": "howdy"}).decode()
+            encoding = meteorjson.dumps({"foo": 9.1, "id": "howdy"}).decode()
             return csp.const(_adapter_payload(kw, encoding))
         elif kw["topic"] == "kafka_topic1" and kw["key"] == "kafka_key2":
-            encoding = orjson.dumps([{"foo": 0.1, "timestamp": datetime(2021, 1, 1)}, {"my_flag": False}]).decode()
+            encoding = meteorjson.dumps([{"foo": 0.1, "timestamp": datetime(2021, 1, 1)}, {"my_flag": False}]).decode()
             return csp.const(_adapter_payload(kw, encoding), timedelta(seconds=1))
         else:
             raise ValueError("This should never be hit")
@@ -688,13 +688,13 @@ def test_kafka_read_write_filter_write(mock_object, my_flag):
 
     def mock_subscribe(*a, **kw):
         if kw["topic"] == "kafka_topic1" and kw["key"] == "kafka_key":
-            encoding = orjson.dumps({"foo": 9.1}).decode()
+            encoding = meteorjson.dumps({"foo": 9.1}).decode()
             return csp.const(_adapter_payload(kw, encoding))
         elif kw["topic"] == "kafka_topic1" and kw["key"] == "kafka_key2":
-            encoding = orjson.dumps([{"foo": 0.1}, {"my_flag": my_flag}]).decode()
+            encoding = meteorjson.dumps([{"foo": 0.1}, {"my_flag": my_flag}]).decode()
             return csp.const(_adapter_payload(kw, encoding), timedelta(seconds=1))
         elif kw["topic"] == "kafka_topic2" and kw["key"] == "kafka_key":
-            encoding = orjson.dumps({"arr": [7.2, -1001.3]}).decode()
+            encoding = meteorjson.dumps({"arr": [7.2, -1001.3]}).decode()
             return csp.const(_adapter_payload(kw, encoding), timedelta(seconds=1))
         else:
             raise ValueError("This should never be hit")

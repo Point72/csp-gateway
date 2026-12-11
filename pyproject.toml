@@ -94,7 +94,7 @@ server = [
     "hydra-core",
     "janus",
     "lerna",
-    "orjson",
+    "meteorjson",
     "perspective-python>=5.6,<6",
     "pyarrow",
     "pydantic>=2",

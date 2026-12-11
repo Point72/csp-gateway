@@ -3,7 +3,7 @@ from datetime import UTC, datetime, timedelta
 from unittest import mock
 
 import csp
-import orjson
+import meteorjson
 import pytest
 
 from csp_gateway import ReadWriteMode, State
@@ -112,7 +112,7 @@ def test_overwrite_json(read_write_mode, tmpdir):
     with open(file) as json_file:
         items = list(json_file)
         assert len(items) == 1
-        json_dict = orjson.loads(items[0])
+        json_dict = meteorjson.loads(items[0])
         actual_date = datetime.fromisoformat(json_dict[_CSP_ENGINE_CYCLE_TIMESTAMP_FIELD]).replace(tzinfo=None)
         assert actual_date == datetime(2020, 1, 1)
 

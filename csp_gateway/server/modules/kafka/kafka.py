@@ -2,7 +2,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, Literal, get_args, get_origin
 
 import csp
-import orjson
+import meteorjson
 from ccflow import BaseModel
 from csp import ts
 from csp.adapters.kafka import (
@@ -64,7 +64,7 @@ def _encode_envelope(encoding: str, csp_timestamp: datetime) -> str:
     csp writes ``DateTimeType.UINT64_MILLIS`` as epoch milliseconds and reads it back the same way,
     so a subscriber using the mapper parses this unchanged.
     """
-    return orjson.dumps(
+    return meteorjson.dumps(
         {
             _ENVELOPE_ENCODING_FIELD: encoding,
             _ENVELOPE_TIMESTAMP_FIELD: int(csp_timestamp.replace(tzinfo=UTC).timestamp() * 1000),
@@ -74,7 +74,7 @@ def _encode_envelope(encoding: str, csp_timestamp: datetime) -> str:
 
 def _decode_envelope(message: str) -> EncodedEngineCycle:
     """Read an envelope written by `_encode_envelope` or by csp's ``JSONTextMessageMapper``."""
-    raw = orjson.loads(message)
+    raw = meteorjson.loads(message)
     timestamp = raw.get(_ENVELOPE_TIMESTAMP_FIELD)
     return EncodedEngineCycle(
         encoding=raw[_ENVELOPE_ENCODING_FIELD],
@@ -318,7 +318,7 @@ class ReadWriteKafka(GatewayModule):
         deserializes it appropriately to convert into an object
         of type specified by `ts_typ`.
         """
-        encoding_obj = orjson.loads(encoding)
+        encoding_obj = meteorjson.loads(encoding)
 
         json_dict = self.deserialize_to_python(encoding_obj, ts_typ=ts_typ)
 
@@ -335,9 +335,9 @@ class ReadWriteKafka(GatewayModule):
     def serialize(self, x: Any) -> str:
         """Serializes an object to json"""
         encoding_for_orjson = self.serialize_to_python(x)
-        return orjson.dumps(
+        return meteorjson.dumps(
             encoding_for_orjson,
-            option=orjson.OPT_SERIALIZE_NUMPY | orjson.OPT_NAIVE_UTC,
+            option=meteorjson.OPT_SERIALIZE_NUMPY | meteorjson.OPT_NAIVE_UTC,
         ).decode()
 
     def serialize_to_python(self, obj: Any) -> Any:

@@ -29,7 +29,7 @@ SERVER_OPTIONAL_IMPORTS = frozenset(
         "httpx2",
         "hydra",
         "janus",
-        "orjson",
+        "meteorjson",
         "perspective",
         "pyarrow",
         "pydantic",

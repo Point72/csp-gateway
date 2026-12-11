@@ -6,7 +6,7 @@ from datetime import timedelta
 from pathlib import Path
 
 import csp
-import orjson
+import meteorjson
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
@@ -73,7 +73,7 @@ def csv_writer(path, data):
 def json_writer(path, data, write_bad_file=False):
     dict_data = convert_to_dict(data)
     with open(path, "wb") as f:
-        data_bytes = orjson.dumps(dict_data)
+        data_bytes = meteorjson.dumps(dict_data)
         if write_bad_file:
             data_bytes = data_bytes[: -1 * int(len(data_bytes) / 3)]
         f.write(data_bytes)
@@ -522,12 +522,12 @@ def test_filedrop_type_custom(structs):
                 new_d[k.upper()] = v
             new_dict_data.append(new_d)
         with open(path, "wb") as f:
-            data_bytes = orjson.dumps(new_dict_data)
+            data_bytes = meteorjson.dumps(new_dict_data)
             f.write(data_bytes)
 
     def custom_loader(path):
         with open(path, "rb") as f:
-            dict_data = orjson.loads(f.read())
+            dict_data = meteorjson.loads(f.read())
         dict_data = [{k.lower(): v for k, v in d.items()} for d in dict_data]
         return dict_data
 
@@ -564,7 +564,7 @@ def test_deserializer(structs):
                 new_d[k.upper()] = v
             new_dict_data.append(new_d)
         with open(path, "wb") as f:
-            data_bytes = orjson.dumps(new_dict_data)
+            data_bytes = meteorjson.dumps(new_dict_data)
             f.write(data_bytes)
 
     def deserializer(data):
