@@ -7,6 +7,7 @@ These tests use the demo ExampleModule and ExampleGatewayChannels from
 csp_gateway.server.demo, which provide a working reference implementation.
 """
 
+import asyncio
 import socket
 import time
 
@@ -297,3 +298,36 @@ class TestMountWebSocketRoutesSelection:
         # Should NOT include other channels
         assert "example_list" not in channels
         assert not any("basket" in c for c in channels if c != "heartbeat")
+
+
+class _StubWebSocket:
+    def __init__(self, blocked: bool = False):
+        self.sent: list[str] = []
+        self._unblocked = asyncio.Event()
+        if not blocked:
+            self._unblocked.set()
+
+    async def send_text(self, message: str) -> None:
+        await self._unblocked.wait()
+        self.sent.append(message)
+
+
+@pytest.mark.asyncio
+async def test_slow_client_does_not_delay_other_subscribers():
+    module = MountWebSocketRoutes()
+    channel = ("example", None)
+    module._subscribers[channel] = {}
+    sockets = {"slow": _StubWebSocket(blocked=True), "fast": _StubWebSocket()}
+    senders = []
+    for uuid, websocket in sockets.items():
+        outbox = module._subscribers[channel][uuid] = asyncio.Queue()
+        senders.append(asyncio.create_task(module._send_loop(uuid, websocket, outbox)))
+
+    module._fan_out(channel, "first")
+    module._fan_out(channel, "second")
+    await asyncio.sleep(0.05)
+
+    assert sockets["fast"].sent == ["first", "second"]
+    assert sockets["slow"].sent == []
+    for sender in senders:
+        sender.cancel()
