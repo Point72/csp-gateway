@@ -366,6 +366,8 @@ class MountSimpleAuthMiddleware(AuthenticationMiddleware, IdentityAwareMiddlewar
         public_router: APIRouter = app.get_router("public")
         check = self.get_check_dependency()
         logout_page = app.ui.mount_auth_page(title="Logout", action=app.api_path("/auth/logout"), submit="Logout") if app.ui is not None else None
+        if app.ui is not None:
+            app.ui.session_refusal(self.unauthorized_status_message)
 
         if self.enable_form_login:
             login_page = (

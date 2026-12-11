@@ -107,6 +107,17 @@ def ui(self, app):
 
 Placement applies when the panel is absent; opening an existing panel preserves its position. `on_open` runs after placement and selection, including for shared URLs and direct `openPanel()` calls. Omit placement and dimension options for the standard tab behavior.
 
+### Session ended
+
+With an auth middleware configured, the header shows "Your session has ended. Sign in again" when a request is refused with the middleware's `unauthorized_status_message`, for example after the session's key is revoked or expires. The link opens the login page and returns to the app afterwards. A refusal for a missing permission does not show it.
+
+The gateway watches its own requests. A module whose components call its own routes with `CallEndpoint(..., result=...)` adds those result fields from its `ui()` hook:
+
+```python
+def ui(self, app):
+  app.watch_session("orders_result", "orders_page")
+```
+
 ### Bringing your own components
 
 Restyling only goes as far as the elements the page already loads. A deployment with its own element library adds it with `UI_PACKAGES`, which takes either the name a distribution registers under its `spaday.components` entry point, or a dotted path to a `ComponentPackage` (or to a callable returning one):

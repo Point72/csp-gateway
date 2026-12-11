@@ -183,6 +183,7 @@ class MountAPIKeyMiddleware(AuthenticationMiddleware):
         """The spaday login and logout markup, or a pair of Nones when the legacy templates are in play."""
         if app.ui is None:
             return None, None
+        app.ui.session_refusal(self.unauthorized_status_message)
         login = app.ui.mount_auth_page(
             title="Login",
             action=app.api_path("/auth/login"),

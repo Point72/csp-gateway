@@ -24,6 +24,7 @@ from hashlib import sha256
 from html import escape
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from urllib.parse import quote
 
 from pydantic import TypeAdapter
 from starlette.requests import Request
@@ -285,6 +286,9 @@ class GatewayUI:
         self._web_app = web_app
         self._settings = settings
         self._regions: dict[Region, list[_Contribution]] = {}
+        # Request results whose refusal means the session has ended, and the details auth middlewares refuse with
+        self._session_results: list[str] = [_ACTION_RESULT, "send_result", "share_layout_result"]
+        self._session_details: list[str] = []
         self._tabs: list[tuple[int, str, str, Any, bool]] = []
         self._tab_actions: dict[str, Any] = {}
         self._settings_open_actions: list[Any] = []
@@ -337,6 +341,40 @@ class GatewayUI:
     @property
     def web_app(self) -> GatewayWebApp:
         return self._web_app
+
+    def watch_session(self, *results: str) -> None:
+        """Show the header's session-ended notice when any of these request `results` is refused.
+
+        Each name is a store field a ``CallEndpoint(..., result=...)`` writes. The notice shows when
+        one of them holds a 401 or 403 whose detail is an auth middleware's refusal message, so a
+        refusal for a missing permission does not count. The gateway watches its own requests; a
+        module with requests of its own adds them from its `ui()` hook::
+
+            app.watch_session("my_module_result")
+        """
+        self._session_results.extend(result for result in results if result not in self._session_results)
+
+    def session_refusal(self, detail: str) -> None:
+        """Record the ``detail`` an auth middleware refuses a request with once its session is gone."""
+        if detail not in self._session_details:
+            self._session_details.append(detail)
+
+    def _session_notice(self) -> Any:
+        """'Your session has ended' with a link to sign in again, or None when no auth middleware is set up."""
+        if not self._session_details:
+            return None
+
+        def refused(result: str) -> Any:
+            status, detail = field(f"{result}.status"), field(f"{result}.body.detail")
+            return all_(any_(eq(status, 401), eq(status, 403)), any_(*(eq(detail, d) for d in self._session_details)))
+
+        login = f"{self.url('/login')}?next={quote(self.url('/'), safe='')}"
+        callout = (
+            WaCallout(variant="warning", size="small")
+            .child(element("span").text("Your session has ended. "))
+            .child(element("a", href=login).text("Sign in again"))
+        )
+        return Show(callout, when=any_(*(refused(result) for result in self._session_results)))
 
     def add(self, region: Region, component: Any, *, order: int = 0, label: str | None = None, name: str | None = None) -> None:
         """Inject a spaday `component` into a named shell `region`.
@@ -1137,7 +1175,7 @@ class GatewayUI:
         )
 
         header_left = self._region(Region.HEADER_LEFT, (-30, logo_img), (-20, title_el), (-10, version_el))
-        header_center = self._region(Region.HEADER_CENTER)
+        header_center = self._region(Region.HEADER_CENTER, (0, self._session_notice()))
         header_right = self._region(Region.HEADER_RIGHT, (110, theme_toggle), (120, plus_button), (130, settings_button))
 
         # Main content: the panel(s), full-bleed (the MAIN container is styled padding:0 below).
