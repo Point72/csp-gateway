@@ -90,6 +90,7 @@ server = [
     "deprecation",
     "duckdb>=1.4.1",
     "fastapi>=0.110",
+    "httptools",
     "httpx2",
     "hydra-core",
     "lerna",
@@ -105,6 +106,7 @@ server = [
     "spaday-webawesome>=0.4.0",
     "transports>=0.12",
     "uvicorn>=0.28.1,<0.55",
+    "uvloop; platform_system != 'Windows'",
     "websockets",
 ]
 client = [
