@@ -52,9 +52,12 @@ def _insert(state, count, distinct_keys=None):
         state.insert(_Record(a=key, b=f"{i}", f=_Enum.A, h=[i, i, i], j={i: i}, g=_SubRecord(suba=i + 1, subb=f"{i + 1}")))
 
 
-@pytest.fixture(params=[StateType.DUCKDB, StateType.DEFAULT], ids=lambda state_type: state_type.name.lower())
+@pytest.fixture(params=[StateType.NATIVE, StateType.DUCKDB, StateType.DEFAULT], ids=lambda state_type: state_type.name.lower())
 def state_type(request, monkeypatch):
-    monkeypatch.setattr(state_module, "_USE_DUCKDB_STATE", request.param == StateType.DUCKDB)
+    if request.param == StateType.NATIVE and state_module._store_native is None:
+        pytest.skip("the native state store is not built")
+    monkeypatch.setattr(state_module, "_USE_NATIVE_STATE", request.param == StateType.NATIVE)
+    monkeypatch.setattr(state_module, "_USE_DUCKDB_STATE", request.param != StateType.DEFAULT)
     monkeypatch.setattr(state_module, "_DUCKDB_BUFFER_THRESHOLD_CURRENT", _BUFFER_THRESHOLD)
     return request.param
 

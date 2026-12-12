@@ -154,13 +154,17 @@ major:  ## bump a major version
 ########
 # DIST #
 ########
-.PHONY: dist-py-wheel dist-py-sdist dist-py-client dist-rs dist-check dist publish
+.PHONY: dist-py-wheel dist-py-sdist dist-py-pure dist-py-client dist-rs dist-check dist publish
 
 dist-py-wheel:  ## build python wheel
 	python -m cibuildwheel --output-dir dist
 
 dist-py-sdist:  ## build python sdist
 	python -m build --sdist -o dist
+
+dist-py-pure:  ## build the server's pure python wheel, for platforms without a platform wheel
+	rm -f csp_gateway/*.so csp_gateway/*.pyd
+	HATCH_BUILD_NO_HOOKS=true python -m build -w -o dist
 
 dist-py-client:  ## build the client's python sdist and wheel, which is pure python
 	# Without the rust build hook, and without an extension an earlier build left in the tree for the wheel to pick up.
@@ -173,7 +177,7 @@ dist-rs:  ## build rust dists
 dist-check:  ## run python dist checker with twine
 	python -m twine check dist/*
 
-dist: clean build dist-rs dist-py-wheel dist-py-sdist dist-py-client dist-check  ## build all dists
+dist: clean build dist-rs dist-py-wheel dist-py-sdist dist-py-pure dist-py-client dist-check  ## build all dists
 
 publish: dist  ## publish python assets
 

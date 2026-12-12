@@ -1,10 +1,16 @@
 import inspect
+import math
+import operator
 import threading
+import weakref
+from _weakref import _remove_dead_weakref
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, time, timedelta, timezone
+from functools import cache
 from typing import Annotated, Any, ClassVar, Literal, Optional, Self, TypeVar
 
+from csp import Enum as CspEnum
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationInfo, WrapValidator, field_serializer, model_serializer, model_validator
 from pydantic_core import SchemaSerializer, core_schema
 
@@ -12,6 +18,11 @@ from ..exceptions import LookupConflict
 from ..id_generator import get_counter
 from .enum_serialization import enum_names_annotation
 from .psp import PerspectiveUtilityMixin, model_metadata
+
+try:
+    from ...csp_gateway import encode as _encode_native
+except ImportError:  # pydantic-core serializes the records where the Rust extension is not built, as in the client wheel.
+    _encode_native = None
 
 IdType = str
 
@@ -32,6 +43,8 @@ __all__ = (
     "ValidatorFn",
     "ValidatorMode",
     "claim_lookup",
+    "disable_weak_lookup",
+    "enable_weak_lookup",
     "global_lookup",
     "incoming",
     "is_gateway_struct_like",
@@ -46,6 +59,9 @@ _global_registry: dict[str, Any] = {}
 
 # Class-specific registry: maps (class, ID) -> instance
 _class_registry: dict[tuple, Any] = {}
+
+# Whether the registries hold each instance through one _WeakEntry, so it resolves only while something else holds it.
+_WEAK_LOOKUP = False
 
 # Bumped on every validator registration/clear so per-class resolved caches invalidate without having
 # to know which classes in which MRO were affected.
@@ -92,7 +108,7 @@ def claim_lookup(value: Any) -> Iterator[None]:
     with _CLAIM_LOCK:
         claimed: dict[Any, Any] = {}
         for record in records:
-            other = claimed.get(record.id, _global_registry.get(record.id))
+            other = claimed.get(record.id, global_lookup(record.id))
             if other is not None and other is not record:
                 raise LookupConflict(f"id already in use: {record.id}")
             claimed[record.id] = record
@@ -142,9 +158,51 @@ def global_lookup(id: IdType, cls: type[T] | None = None) -> T | None:
     Returns:
         The instance if found, None otherwise.
     """
-    if cls is not None:
-        return _class_registry.get((cls, id))
-    return _global_registry.get(id)
+    entry = _global_registry.get(id) if cls is None else _class_registry.get((cls, id))
+    return entry() if type(entry) is _WeakEntry else entry
+
+
+class _WeakEntry(weakref.ref):
+    """A weak registry entry that drops itself from both registries once its instance is gone."""
+
+    __slots__ = ("cls", "id")
+
+    def __new__(cls, instance: Any, id: IdType) -> Self:
+        self = super().__new__(cls, instance, _evict)
+        self.cls, self.id = type(instance), id
+        return self
+
+
+def _evict(entry: _WeakEntry) -> None:
+    # Runs on whichever thread drops the last reference. Each removal is atomic and only of a dead entry, so
+    # an instance registered under the same ID since stays.
+    _remove_dead_weakref(_global_registry, entry.id)
+    _remove_dead_weakref(_class_registry, (entry.cls, entry.id))
+
+
+def enable_weak_lookup() -> None:
+    """Hold registered instances weakly: ``lookup`` and ``global_lookup`` resolve an ID only while
+    something else, such as a state or a csp edge, still references its instance, so replaced records are released.
+
+    Instances registered before the call move over; switch before records are created by other threads.
+    """
+    global _WEAK_LOOKUP
+    _WEAK_LOOKUP = True
+    # Copies, not views: a collection while walking can evict entries.
+    for registry in (_global_registry, _class_registry):
+        for key, instance in registry.copy().items():
+            if type(instance) is not _WeakEntry:
+                registry[key] = _WeakEntry(instance, key if registry is _global_registry else key[1])
+
+
+def disable_weak_lookup() -> None:
+    """Hold every registered instance for the life of the process (the default); instances still alive move back."""
+    global _WEAK_LOOKUP
+    _WEAK_LOOKUP = False
+    for registry in (_global_registry, _class_registry):
+        for key, entry in registry.copy().items():
+            if type(entry) is _WeakEntry and (instance := entry()) is not None:
+                registry[key] = instance
 
 
 class GatewayLookupMixin:
@@ -190,14 +248,15 @@ class GatewayLookupMixin:
         if getattr(type(self), "_include_in_lookup", True):
             id = getattr(self, "id", None)
             if id is not None:
-                _global_registry[id] = self
-                _class_registry[(type(self), id)] = self
+                entry = _WeakEntry(self, id) if _WEAK_LOOKUP else self
+                _global_registry[id] = entry
+                _class_registry[(type(self), id)] = entry
 
     def _unregister(self) -> None:
         id = getattr(self, "id", None)
-        if _global_registry.get(id) is self:
+        if global_lookup(id) is self:
             del _global_registry[id]
-        if _class_registry.get((type(self), id)) is self:
+        if global_lookup(id, type(self)) is self:
             del _class_registry[(type(self), id)]
 
     @classmethod
@@ -222,7 +281,7 @@ class GatewayLookupMixin:
         Returns:
             The instance if found in this class's registry, None otherwise.
         """
-        return _class_registry.get((cls, id))
+        return global_lookup(id, cls)
 
 
 class GatewayPydanticMixin:
@@ -602,7 +661,7 @@ class GatewayStruct(
         }
 
     @classmethod
-    def _dump_json_list(cls, records: list[Self]) -> bytes | None:
+    def _dump_json_list(cls, records: list[Self], native: bool = True) -> bytes | None:
         """Serialize records that are all exactly ``cls`` as a JSON array, byte-identical to dumping each.
 
         Each record would otherwise call back into Python through `_drop_implicitly_unset`, and
@@ -612,11 +671,21 @@ class GatewayStruct(
         the same way. Nested structs keep both. Runs are capped at `_DUMP_CHUNK` records: one native
         call holds the GIL throughout, and the csp engine thread needs it to tick.
 
+        Where the native encoder has a plan for ``cls`` (see `_Planner`) and ``native`` is set, it writes
+        each chunk of `_DUMP_CHUNK` records without calling into Python, and a chunk it declines goes the
+        way above.
+
         ``None`` when ``cls`` could serialize differently this way; see `_build_list_serializer`.
         """
         serializers = cls._list_serializers()
         if serializers is None:
             return None
+        if native and _encode_native is not None and (plan := cls._native_plan()) is not None:
+            pieces = []
+            for start in range(0, len(records), _DUMP_CHUNK):
+                chunk = list(records[start : start + _DUMP_CHUNK])
+                pieces.append(_encode_native.dump(plan, chunk) or GatewayStruct._dump_json_list.__func__(cls, chunk, native=False)[1:-1])
+            return b"[" + b",".join(pieces) + b"]"
         maybe_unset = cls._maybe_unset_fields()
         has_timestamp = "timestamp" in cls.model_fields
         pieces = [b"["]
@@ -635,6 +704,15 @@ class GatewayStruct(
         pieces.append(b"]")
         # Exact bytes pieces, so CPython copies them into the response without holding the GIL.
         return b"".join(pieces)
+
+    @classmethod
+    def _native_plan(cls) -> Any:
+        """The native encoder's plan for records of exactly ``cls``, or None; rebuilt if pydantic rebuilds the core schema."""
+        schema = cls.__pydantic_core_schema__
+        cached = cls.__dict__.get("_gateway_native_plan")
+        if cached is None or cached[0] is not schema:
+            cached = cls._gateway_native_plan = (schema, _build_plan(schema) if _encodes_like_pydantic() else None)
+        return cached[1]
 
     @classmethod
     def _list_serializers(cls) -> dict[bool, SchemaSerializer] | None:
@@ -806,6 +884,234 @@ class _BoundSerializer:
 
     def to_json(self, records: list, exclude: set[str] | None) -> bytes:
         return self._serializer.to_json(records, by_alias=self._by_alias, exclude={"__all__": exclude} if exclude else None)
+
+
+class _Unsupported(Exception):
+    """A shape the native encoder does not write, or not provably as pydantic does."""
+
+
+def _build_plan(schema: dict) -> Any:
+    """The native encoder's compiled plan for records of a struct with core ``schema``, or None where it has none."""
+    try:
+        return _encode_native.compile(_Planner(schema).root())
+    except _Unsupported:
+        return None
+
+
+def _json_mode(config: dict, kind: str) -> str:
+    """How ``config`` writes a float, or a value of temporal core schema type ``kind``, in JSON."""
+    if kind == "float":
+        return config.get("ser_json_inf_nan", "null")
+    if kind == "timedelta" and "ser_json_temporal" not in config:
+        # pydantic-core: `ser_json_temporal`, where set, overrides `ser_json_timedelta`.
+        return {"float": "seconds"}.get(config.get("ser_json_timedelta", "iso8601"), "iso8601")
+    return config.get("ser_json_temporal", "iso8601")
+
+
+def _writes_enum_name(function: Any) -> bool:
+    """Whether a plain serializer is one that writes an enum member as its name, which needs no Python to repeat."""
+    return function is CspEnum._serialize or (isinstance(function, operator.attrgetter) and repr(function) == "operator.attrgetter('name')")
+
+
+class _Planner:
+    """Walks a struct's core schema into the nested tuples the native encoder's ``compile`` takes.
+
+    A plan gives each field's output key and how the encoder writes its value, named after the core schema type
+    it is written as. A struct with any field of another kind, or one not provably written as pydantic writes it,
+    has no plan. Whatever is finite is asked of pydantic instead of re-derived: each enum member is written here.
+    """
+
+    def __init__(self, schema: dict) -> None:
+        self._root, definitions = (schema["schema"], schema["definitions"]) if schema.get("type") == "definitions" else (schema, ())
+        self._definitions = {definition["ref"]: definition for definition in definitions}
+        # Refs being expanded: a recursive type has no plan.
+        self._active: set[str] = set()
+        self._config: dict = {}
+
+    def root(self) -> tuple:
+        # A model: `_list_serializers` has checked.
+        model = _unwrap_copy(self._root)[1]
+        self._config = model.get("config") or {}
+        return self._model(model)
+
+    def _mode(self, config: dict, kind: str) -> str:
+        # Inside a nested struct, which pydantic writes through a wrap serializer, a value is written by its own
+        # model's config or by the outermost one depending on the path, so a plan only covers models that agree.
+        mode = _json_mode(config, kind)
+        if mode != _json_mode(self._config, kind):
+            raise _Unsupported(kind)
+        return mode
+
+    def _node(self, schema: dict, config: dict) -> tuple:
+        if schema.get("type") == "definition-ref" and "serialization" not in schema:
+            # A missing definition leaves the ref, which has no plan.
+            schema = self._definitions.get(schema["schema_ref"], schema)
+        ref = schema.get("ref")
+        if ref is not None:
+            if ref in self._active:
+                raise _Unsupported("recursive")
+            self._active.add(ref)
+        node = self._expand(schema, config)
+        # `_Unsupported` abandons the whole plan, so needs no clean-up.
+        self._active.discard(ref)
+        return node
+
+    def _expand(self, schema: dict, config: dict) -> tuple:
+        kind = schema.get("type")
+        if kind == "model":
+            return self._model(schema)
+        if "serialization" in schema or kind == "enum":
+            return self._enum(schema, config)
+        if kind in ("default", "function-before", "function-after", "function-wrap"):
+            # Validators only, written as the schema they wrap.
+            return self._node(schema["schema"], config)
+        if kind in ("str", "int", "bool"):
+            return (kind,)
+        if kind in ("float", "any"):
+            return (kind, self._mode(config, "float"))
+        if kind in ("datetime", "date", "time", "timedelta"):
+            if self._mode(config, kind) != ("seconds" if kind == "timedelta" else "iso8601"):
+                raise _Unsupported(kind)
+            return (kind,)
+        if kind == "nullable":
+            return (kind, self._node(schema["schema"], config))
+        if kind == "list":
+            return (kind, self._node(schema.get("items_schema") or core_schema.any_schema(), config))
+        if kind == "dict":
+            keys = schema.get("keys_schema")
+            if keys is None or keys.get("type") != "str" or "serialization" in keys:
+                raise _Unsupported("dict keys")
+            return (kind, self._node(schema.get("values_schema") or core_schema.any_schema(), config))
+        raise _Unsupported(kind)
+
+    def _model(self, schema: dict) -> tuple:
+        cls = schema["cls"]
+        config = schema.get("config") or {}
+        by_alias = bool(config.get("serialize_by_alias", False))
+        serialization = schema.get("serialization")
+        if serialization is None:
+            maybe_unset = frozenset()
+        elif (
+            serialization.get("type") == "function-wrap"
+            and serialization.get("function") is GatewayStruct._drop_implicitly_unset
+            and cls._implicitly_unset is GatewayStruct._implicitly_unset
+            # `_drop_implicitly_unset` picks keys by the model config, pydantic by the core one.
+            and bool(cls.model_config.get("serialize_by_alias", False)) == by_alias
+        ):
+            maybe_unset = cls._maybe_unset_fields()
+        else:
+            raise _Unsupported("model serializer")
+        fields_schema = _unwrap_copy(schema["schema"])[1]
+        if (
+            "allow" in (config.get("extra_fields_behavior"), schema.get("extra_behavior"), fields_schema.get("extra_behavior"))
+            or fields_schema.get("type") != "model-fields"
+            or fields_schema.get("computed_fields")
+        ):
+            raise _Unsupported("model fields")
+        fields, keys = [], []
+        for name, field in fields_schema["fields"].items():
+            if field.get("serialization_exclude_if") is not None:
+                raise _Unsupported(name)
+            key = (field.get("serialization_alias") or name) if by_alias else name
+            keys.append(key)
+            if field.get("serialization_exclude"):
+                fields.append((name, None, False, None))
+            elif serialization is not None and name == "timestamp" and _is_plain_timestamp(field):
+                fields.append((name, key, name in maybe_unset, ("timestamp",)))
+            else:
+                fields.append((name, key, name in maybe_unset, self._node(field["schema"], config)))
+        # Dropping an unset field pops its key, which would also drop another field written under it.
+        if len(set(keys)) != len(keys):
+            raise _Unsupported("shared key")
+        return ("model", cls, tuple(fields))
+
+    def _enum(self, schema: dict, config: dict) -> tuple:
+        serialization = schema.get("serialization")
+        if serialization is None:
+            members = schema["members"]
+            # pydantic infers a value with the outermost config, which a plan built per model cannot see; and a float
+            # could be written differently by inference inside a nested struct. These are written alike everywhere.
+            if not all(type(v) in (str, bool, int, type(None)) for v in (m.value for m in members)):
+                raise _Unsupported("enum value")
+        elif serialization.get("type") == "function-plain" and _writes_enum_name(serialization.get("function")):
+            members = self._members(schema)
+        else:
+            raise _Unsupported("serializer")
+        if self._definitions:
+            schema = core_schema.definitions_schema(schema, list(self._definitions.values()))
+        try:
+            serializer = SchemaSerializer(schema, config)
+            fragments = tuple(serializer.to_json(member, warnings="error") for member in members)
+        except Exception:  # noqa: BLE001
+            raise _Unsupported("enum member") from None
+        return ("enum", tuple(members), fragments)
+
+    def _members(self, schema: dict) -> list:
+        """The members an enum schema with a name serializer validates to; pydantic writes each, so any will do."""
+        kind = schema.get("type")
+        if kind == "enum":
+            return schema["members"]
+        if kind == "union":
+            for choice in schema["choices"]:
+                choice = choice[0] if isinstance(choice, tuple) else choice
+                if choice.get("type") == "definition-ref":
+                    choice = self._definitions.get(choice["schema_ref"], {})
+                if choice.get("type") in ("enum", "union"):
+                    return self._members(choice)
+        if kind == "function-before":
+            # csp.Enum validates through its own classmethod.
+            owner = getattr(schema.get("function", {}).get("function"), "__self__", None)
+            if isinstance(owner, type) and issubclass(owner, CspEnum):
+                return list(owner.__members__.values())
+        raise _Unsupported("enum members")
+
+
+@cache
+def _encodes_like_pydantic() -> bool:
+    """Whether the native encoder writes values as the installed pydantic-core does, checked once per process.
+
+    pydantic-core formats numbers and strings with the serde_json it was built with, which need not be the one
+    the extension was built with. The probe has every kind the encoder formats itself, and the values easiest to
+    get wrong; enum members it copies from pydantic.
+    """
+
+    class _Probe(GatewayStruct):
+        floats: list[float]
+        ints: list[int]
+        texts: list[str]
+        flags: list[bool]
+        datetimes: list[datetime]
+        dates: list[date]
+        times: list[time]
+        timedeltas: list[timedelta]
+        mapping: dict[str, Any]
+
+    floats = [0.0, -0.0, 1.0, 0.1, 1 / 3, 2 / 3, 1e15, 1e16, 1e17, 1e21, 1e22, 1e-4, 1e-5, 1e-7, 2.5e-5, 123456.789, 9007199254740993.0]
+    floats += [5e-324, 2.2250738585072014e-308, 1.7976931348623157e308, -1.5e300, math.nan, math.inf, -math.inf]
+    texts = ["", "plain", '"\\/', "".join(map(chr, range(32))), "\x7f", "é", "  ", "😀", "日本"]
+    offsets = (UTC, timezone(timedelta(hours=5, minutes=30)), timezone(-timedelta(minutes=30)), timezone(timedelta(hours=23, minutes=59)))
+    datetimes = [datetime(1, 1, 1), datetime(9999, 12, 31, 23, 59, 59, 999999), datetime(2026, 12, 4, 1, 2, 3, 40)]
+    datetimes += [datetime(2020, 2, 29, 12, 0, 0, 500, tzinfo=tz) for tz in offsets]
+    timedeltas = [timedelta(0), timedelta(days=-1, microseconds=1), timedelta(seconds=1.5), timedelta.max, timedelta.min]
+    records = [
+        _Probe.from_field_values(
+            id="1",
+            timestamp=datetime(2026, 1, 1, 0, 0, 0, 1),
+            floats=floats,
+            ints=[0, -1, 2**63 - 1, -(2**63)],
+            texts=texts,
+            flags=[True, False],
+            datetimes=datetimes,
+            dates=[date(1, 1, 1), date(999, 12, 31), date(2024, 2, 29)],
+            times=[time(0, 0), time(23, 59, 59, 999999), time(1, 2, 3, 4)],
+            timedeltas=timedeltas,
+            mapping={"a": [1, 2.5, None, True, "x"], "": {"\n": (1, -0.0)}},
+        ),
+        _Probe.from_field_values(timestamp=datetime(2020, 1, 1, 0, 30, tzinfo=timezone(timedelta(hours=-5)))),
+        _Probe.from_field_values(id="3", timestamp=None),
+    ]
+    plan = _build_plan(_Probe.__pydantic_core_schema__)
+    return plan is not None and _encode_native.dump(plan, records) == b",".join(record.type_adapter().dump_json(record) for record in records)
 
 
 def is_gateway_struct_like(cls) -> bool:
