@@ -4,11 +4,11 @@ version = 4
 
 [[package]]
 name = "csp_gateway"
-version = "3.0.0"
+version = "3.1.0"
 
 [[package]]
 name = "csp_gateway_py"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "csp_gateway",
  "pyo3",

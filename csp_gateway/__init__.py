@@ -1,4 +1,4 @@
-__version__ = "3.0.0"
+__version__ = "3.1.0"
 
 from ._optional_dependencies import (
     CLIENT_OPTIONAL_IMPORTS as _CLIENT_OPTIONAL_IMPORTS,
