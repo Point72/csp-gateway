@@ -41,6 +41,12 @@ cd csp-gateway
 
 Follow the instructions for [installing Rust](https://rustup.rs) for your system.
 
+Rust builds the optional extension, `csp_gateway.csp_gateway`. To build or install without it, set `HATCH_BUILD_NO_HOOKS=true`:
+
+```bash
+HATCH_BUILD_NO_HOOKS=true make develop-py
+```
+
 ## Install Python dependencies
 
 Python build and develop dependencies are specified in the `pyproject.toml`, but you can manually install them:
@@ -58,6 +64,8 @@ Build the python project in the usual manner:
 ```bash
 make build
 ```
+
+`make dist-py-pure` builds the pure-Python wheel, without the extension.
 
 ## Lint and Autoformat
 

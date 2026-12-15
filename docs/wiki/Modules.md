@@ -1250,6 +1250,14 @@ With `materialize: False`, a serialization error after headers have been sent ca
 State queries still collect their results before serialization; batching does not bound query memory.
 Middleware that reads and rebuilds responses, including `AuthFilterMiddleware`, may materialize them independently.
 
+With the Rust extension installed, three options in `csp_gateway.server.gateway.csp.state` make large `state` responses cheaper. All are on by default; call the matching `disable_` function before the `Gateway` starts to turn one off:
+
+- `enable_state_row_cache()` keeps each record's JSON until the record is replaced. Assigning a field of a served record, or of a struct nested in it, is picked up without ticking it again; changing a list or dict field in place is not.
+- `enable_native_state()` keeps state in the extension instead of DuckDB, with the same results; DuckDB answers the filters the extension does not evaluate.
+- `enable_state_warm_up()` encodes every native state's rows in a background thread once the gateway serves `state` routes, so the first query does not have to.
+
+In a gateway holding millions of records, Python's garbage collector can stall the engine for seconds. Calling `gc.collect()` and then `gc.freeze()` once the initial load is complete leaves those records out of later collections; measure before adopting it.
+
 > [!IMPORTANT]
 >
 > `send` is only available if a `GatewayModule` has called `add_send_channel` or `force_mount_all` is `True`.

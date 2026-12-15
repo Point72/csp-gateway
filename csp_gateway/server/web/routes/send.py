@@ -50,7 +50,7 @@ def add_send_routes(
             If such a key does not exist or is not mounted, this endpoint will raise a `404` error.
             """
 
-            log.debug(f"send: {data}")
+            log.debug("send: %s", data)
 
             # Throw 404 if not a supported channel
             if not hasattr(request.app.gateway.channels, field):
@@ -105,7 +105,7 @@ def add_send_routes(
         )(send)
 
         def send(data: incoming(dict[subroute_key, model]), request: Request) -> list_model:  # type: ignore[valid-type]
-            log.debug(f"send: {data}")
+            log.debug("send: %s", data)
 
             # Throw 404 if not a supported channel
             if not hasattr(request.app.gateway.channels, field):
@@ -155,7 +155,7 @@ def add_send_routes(
             Records may carry their own `id`; one already in lookup for another record is a `409`, and nothing is sent.
             """
 
-            log.debug(f"send: {data}")
+            log.debug("send: %s", data)
 
             # Throw 404 if not a supported channel
             if not hasattr(request.app.gateway.channels, field):
