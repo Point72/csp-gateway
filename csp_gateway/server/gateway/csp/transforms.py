@@ -10,7 +10,6 @@ channel's ticks. The channel itself, and every other module, still has the ticks
 
 from collections.abc import Callable
 from datetime import timedelta
-from operator import attrgetter
 from typing import Any, TypeVar
 
 import csp
@@ -47,16 +46,53 @@ class _Node(EngineTransform):
         return out
 
 
-class _Sample(EngineTransform):
-    def __init__(self, interval: timedelta):
-        self._interval = interval
-
-    def apply(self, edge: Edge) -> Edge:
-        return csp.sample(csp.timer(self._interval), edge)
+def _positive(interval: timedelta) -> timedelta:
+    if interval <= timedelta(0):
+        raise ValueError(f"The interval of an engine transform has to be positive, and is {interval}")
+    return interval
 
 
 @csp.node
-def _latest_by_key(x: ts["T"], interval: timedelta, key: object) -> ts[["T"]]:
+def _last_in_interval(x: ts["T"], interval: timedelta) -> ts["T"]:
+    with csp.alarms():
+        alarm = csp.alarm(bool)
+    with csp.state():
+        s_ticked = False
+
+    with csp.start():
+        csp.schedule_alarm(alarm, interval, True)
+
+    if csp.ticked(x):
+        s_ticked = True
+
+    if csp.ticked(alarm):
+        csp.schedule_alarm(alarm, interval, True)
+        if s_ticked:
+            s_ticked = False
+            return x
+
+
+class _Sample(EngineTransform):
+    def __init__(self, interval: timedelta):
+        self._interval = _positive(interval)
+
+    def apply(self, edge: Edge) -> Edge:
+        return _last_in_interval(edge, self._interval)
+
+
+def _key(record: Any, names: tuple[str, ...]) -> Any:
+    """What a record is conflated by: its `names` attributes, or items of a dict, with None for one it does not have."""
+    key = tuple(record.get(name) if isinstance(record, dict) else getattr(record, name, None) for name in names)
+    try:
+        hash(key)
+    except TypeError:
+        # A list, say, which cannot key a dict but says what it holds.
+        return repr(key)
+    return key
+
+
+@csp.node
+def _latest_by_key(x: ts["T"], interval: timedelta, names: tuple) -> ts[["T"]]:
     with csp.alarms():
         alarm = csp.alarm(bool)
     with csp.state():
@@ -66,7 +102,10 @@ def _latest_by_key(x: ts["T"], interval: timedelta, key: object) -> ts[["T"]]:
         csp.schedule_alarm(alarm, interval, True)
 
     if csp.ticked(x):
-        s_latest[key(x)] = x
+        key = _key(x, names)
+        # Taken out first, so that the records of an interval come out in the order they last ticked.
+        s_latest.pop(key, None)
+        s_latest[key] = x
 
     if csp.ticked(alarm):
         csp.schedule_alarm(alarm, interval, True)
@@ -78,11 +117,11 @@ def _latest_by_key(x: ts["T"], interval: timedelta, key: object) -> ts[["T"]]:
 
 class _Conflate(EngineTransform):
     def __init__(self, keyby: str | tuple[str, ...], interval: timedelta):
-        self._key = attrgetter(*((keyby,) if isinstance(keyby, str) else keyby))
-        self._interval = interval
+        self._names = (keyby,) if isinstance(keyby, str) else tuple(keyby)
+        self._interval = _positive(interval)
 
     def apply(self, edge: Edge) -> Edge:
-        return csp.unroll(_latest_by_key(edge, self._interval, self._key))
+        return csp.unroll(_latest_by_key(edge, self._interval, self._names))
 
 
 class EngineTransforms:
@@ -95,10 +134,18 @@ class EngineTransforms:
 
     @staticmethod
     def sample(interval: timedelta) -> EngineTransform:
-        """The channel's last tick, once every `interval`."""
+        """The last record to tick in each `interval`, at its end. Nothing for an interval with no tick.
+
+        Of a list or a dict basket, whose records are taken one at a time, that is one record: `conflate`
+        keeps one for each key.
+        """
         return _Sample(interval)
 
     @staticmethod
     def conflate(keyby: str | tuple[str, ...], interval: timedelta) -> EngineTransform:
-        """Every `interval`, the last tick since the one before for each value of the `keyby` attributes."""
+        """At the end of each `interval`, the last record to tick in it for each value of the `keyby` attributes.
+
+        They come out in the order they last ticked. A record without an attribute, or a dict without the
+        item, is keyed by None for it.
+        """
         return _Conflate(keyby, interval)

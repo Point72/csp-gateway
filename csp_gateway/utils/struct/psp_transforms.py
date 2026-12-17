@@ -94,6 +94,8 @@ def _joined(name: str, separator: str, front: str, end: str) -> Callable[[Any], 
         items = getattr(record, name, None)
         return None if items is None else f"{front}{separator.join(map(_text, items))}{end}"
 
+    # The field of this name as text, so unset where the field is: see `Column`.
+    value.reads_its_field = True
     return value
 
 

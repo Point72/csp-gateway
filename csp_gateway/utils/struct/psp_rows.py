@@ -34,6 +34,7 @@ from .psp import (
     _json_str,
     _list_builder,
     _map_types,
+    _reads_its_field,
     _scalar_arrow_type,
     _strip_annotated,
     _struct_builder,
@@ -87,11 +88,21 @@ def _field_descriptions(cls: type) -> dict[str, str]:
     elif dataclasses.is_dataclass(cls):
         out.update({field.name: field.metadata["description"] for field in dataclasses.fields(cls) if field.metadata.get("description")})
     for name, annotation in (row_fields(cls) or {}).items():
-        if name not in out and get_origin(annotation) is typing.Annotated:
-            described = [meta.description for meta in get_args(annotation)[1:] if isinstance(getattr(meta, "description", None), str)]
-            if described:
-                out[name] = described[0]
+        if name not in out and (description := _annotated_description(annotation)):
+            out[name] = description
     return out
+
+
+def _annotated_description(annotation: Any) -> str | None:
+    """The first description in the ``Annotated`` metadata of an annotation, or of what it is an ``Optional`` or a union of."""
+    if get_origin(annotation) is typing.Annotated:
+        for meta in get_args(annotation)[1:]:
+            if isinstance(getattr(meta, "description", None), str):
+                return meta.description
+        return _annotated_description(get_args(annotation)[0])
+    if _is_optional(annotation):
+        return _annotated_description(_get_type_from_optional(annotation))
+    return None
 
 
 def _json_builder(values: list[Any]) -> pyarrow.Array:
@@ -190,7 +201,7 @@ class _RowColumns:
         self.from_fields: list[str] = []
         #: The description of each column that has one, by the name Perspective gives the column.
         self.described: dict[str, str] = {}
-        #: The columns of the name of a field, read from it or declared in its place, which a `csp.Struct` record can leave unset.
+        #: The columns that are a field, read as it is or as a declared column reads it, which a `csp.Struct` record can leave unset.
         self.of_fields: list[str] = []
         fields = {name: annotation for name, annotation in (row_fields(cls) or {}).items() if not name.startswith("_")}
         descriptions = _field_descriptions(cls) if fields else {}
@@ -198,7 +209,7 @@ class _RowColumns:
             excluded = _is_excluded(name, excluded_columns) if excluded_columns else False
             if excluded is True:
                 continue
-            if name in fields:
+            if name in fields and (name not in declared or _reads_its_field(declared[name])):
                 self.of_fields.append(name)
             if name in declared:
                 column = declared[name]
@@ -210,7 +221,7 @@ class _RowColumns:
                 continue
             built = _builder(fields[name], excluded or None, within | {cls})
             if built is None:
-                self.of_fields.pop()
+                self.of_fields.remove(name)
                 log.warning(f"Field has no perspective conversion, ignoring in perspective tables: {cls.__name__}.{name}")
                 continue
             self._add(name, built[0], _attribute(name), built[1])

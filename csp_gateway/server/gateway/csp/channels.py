@@ -184,7 +184,16 @@ def _declared_annotations(namespace: dict) -> dict:
             return {}
         import annotationlib
 
-        annotations = annotationlib.call_annotate_function(annotate, annotationlib.Format.FORWARDREF)
+        try:
+            annotations = annotationlib.call_annotate_function(annotate, annotationlib.Format.FORWARDREF)
+        except TypeError as error:
+            # csp refuses `ts[Annotated[...]]` as the annotation is evaluated, before the channel it is on is known.
+            if "Argument to ts must" not in str(error):
+                raise
+            raise TypeError(
+                f"{namespace.get('__qualname__', 'A channels class')} declares a channel with Annotated inside ts[...], which csp "
+                f"does not accept. Put the markers around the time series instead, as Annotated[ts[...], marker]: {error}"
+            ) from error
     module = sys.modules.get(namespace.get("__module__"))
     scope = {**(vars(module) if module is not None else {}), **namespace}
     out = {}

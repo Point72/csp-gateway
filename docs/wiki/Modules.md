@@ -1198,9 +1198,9 @@ The marker goes around the time series. `ts[Annotated[Order, ...]]` is refused w
 
 A column's type is a Python type (`str`, `int`, `float`, `bool`, `datetime`, `date`, or a `list` of one), or a `pyarrow.DataType` for anything else: an Arrow struct type gives dotted columns, as a nested struct does.
 
-For a [row type](#row-types) whose fields are read, `columns` takes the place of the fields it names and adds to the rest, which are read as before. For any other type, a plain class included, the columns declared are all the table has. A missing attribute is a null cell. A value that is not of the column's type fails that batch's update, and the error logged gives the channel and the column.
+For a [row type](#row-types) whose fields are read, `columns` takes the place of the fields it names and adds to the rest, which are read as before. For any other type, a plain class included, the columns declared are all the table has. A record that is a `dict` has its items read in place of attributes. A missing attribute or item is a null cell. A value that is not of the column's type fails that batch's update, and the error logged gives the channel and the column.
 
-In an update to an indexed table, a column declared in place of a field is left out where the record leaves that field unset, so the row keeps its value as it would for the field. A column that is not a field is computed and sent with every update.
+In an update to an indexed table, a column that reads its field, as one declared with a type alone or made by `stringify_lists` does, is left out where the record leaves that field unset, so the row keeps its value as it would for the field. A column with a `value` is computed and sent with every update, which makes it safe to index a table by.
 
 A `Column`'s `value` gets the record itself, not a `model_dump()` of it, so nested structs are struct instances and no pydantic serializer of the field applies. It must not change the record. Excluding a declared column by name, with `excluded_columns`, drops it.
 
@@ -1233,13 +1233,13 @@ class MyChannels(GatewayChannels):
     marks: Annotated[ts[Mark], EngineTransforms.sample(timedelta(seconds=5))] = None
 ```
 
-| Transform                   | Gives                                                                                 |
-| --------------------------- | ------------------------------------------------------------------------------------- |
-| `node(fn)`                  | The time series a csp node or graph returns for the channel's. It can be of any type. |
-| `conflate(keyby, interval)` | Every `interval`, the last tick since the one before for each value of `keyby`.       |
-| `sample(interval)`          | The channel's last tick, once every `interval`.                                       |
+| Transform                   | Gives                                                                                   |
+| --------------------------- | --------------------------------------------------------------------------------------- |
+| `node(fn)`                  | The time series a csp node or graph returns for the channel's. It can be of any type.   |
+| `conflate(keyby, interval)` | At the end of each `interval`, the last record to tick in it for each value of `keyby`. |
+| `sample(interval)`          | The last record to tick in each `interval`, and nothing for an interval with no tick.   |
 
-Several on one channel apply in the order declared, and a `PerspectiveTransforms` marker on the same channel then applies to what they give. A node that returns a list has it unrolled, as a list channel is. The type a node returns has to be a [row type](#row-types), or have its columns declared: a node that returns a `dict` needs `PerspectiveTransforms.columns` beside it.
+Several on one channel apply in the order declared, and a `PerspectiveTransforms` marker on the same channel then applies to what they give. A transform is given the channel's records one at a time: a list channel is unrolled and a dict basket's keys are merged first. So `sample` keeps one record of a list or a basket, where `conflate` keeps one for each key. A node that returns a list has it unrolled in turn. The type a node returns has to be a [row type](#row-types), or have its columns declared: a node that returns a `dict` needs `PerspectiveTransforms.columns` beside it.
 
 A node runs on the csp engine thread for every tick, where a `PerspectiveTransforms` marker costs the engine nothing. Use one for what needs state, or to send Perspective less. On the benchmark's record with a list of ten structs, a node that builds a `dict` or a `csp.Struct` adds about 1 µs a tick, and one that builds a `GatewayStruct` about 4 µs.
 
@@ -1291,7 +1291,7 @@ class MyChannels(GatewayChannels):
 - A table made by `server_views` keeps the descriptions of its columns, but has none of its own.
 - A `client-server` table (the default architecture) is shown from a copy in the browser, which has the descriptions of the columns but not of the table. Use the `server` architecture for a table whose own description should show.
 
-A column declared by a transform is described by its `Column`, as in `Column(str, summarize_legs, description="The legs, one after another.")`. A dataclass, `csp.Struct` or `msgspec.Struct` type gives its docstring as the table's description, and has no column descriptions but those.
+A column declared by a transform is described by its `Column`, as in `Column(str, summarize_legs, description="The legs, one after another.")`. A dataclass, `csp.Struct` or `msgspec.Struct` type gives its docstring as the table's description. A dataclass field is described by a `description` in its `metadata`, and a field of any of them by a `msgspec.Meta` or pydantic `Field` in its `Annotated` metadata.
 
 The descriptions leave out excluded columns. A description of a column the table does not have is left out too: with `list_flatten: stringify`, for instance, a list of structs is one text column, and the columns inside it are not there to describe.
 

@@ -1305,16 +1305,47 @@ class TestPerspectiveTransforms:
         table = Server().new_local_client().table(encoder.empty_ipc())
         assert (table.schema()["limits.low"], table.schema()["limits.high"]) == ("float", "float")
 
-    def test_a_column_in_place_of_an_unset_field_is_left_out_of_a_partial_batch(self):
-        joined = Column(str, lambda record: "none" if record.tags is None else ",".join(record.tags))
-        encoder = PerspectiveTransforms.columns(tags=joined, n=Column(int, lambda record: len(record.tags or ()))).encoder(_Tagged)
+    def test_a_column_that_reads_an_unset_field_is_left_out_of_a_partial_batch(self):
+        count = Column(int, lambda record: len(record.tags or ()))
         records = [_Tagged(id="a"), _Tagged(id="b", tags=["x"])]
-        assert encoder.encode(records).column("tags").to_pylist() == ["none", "x"]
-        partial = encoder.encode(records, partial=True)
+        for transform in (PerspectiveTransforms.columns(tags=list[str], n=count), PerspectiveTransforms.stringify_lists()):
+            encoder = transform.encoder(_Tagged)
+            assert encoder.encode(records).column("tags").to_pylist()[0] is None
+            partial = encoder.encode(records, partial=True)
+            assert "tags" not in partial.column_names
+            assert encoder._encode_dumped(records, partial=True).column_names == partial.column_names
+            assert encoder.encode(records[::-1], partial=True).column("tags").to_pylist()[1] is None
         # The column that is no field is computed whatever the record sets.
-        assert "tags" not in partial.column_names and partial.column("n").to_pylist() == [0, 1]
-        assert encoder._encode_dumped(records, partial=True).column_names == partial.column_names
-        assert encoder.encode(records[::-1], partial=True).column("tags").to_pylist() == ["x", "none"]
+        assert partial.column_names[-1] != "n" and PerspectiveTransforms.columns(n=count).encoder(_Tagged).encode(records, partial=True).column(
+            "n"
+        ).to_pylist() == [0, 1]
+
+    def test_a_computed_column_is_sent_whatever_the_record_sets(self):
+        """One in place of an unset field included, as the index of a table can be."""
+        key = Column(str, lambda record: f"{record.id}/{len(record.tags or ())}")
+        encoder = PerspectiveTransforms.columns(tags=key).encoder(_Tagged)
+        table = Server().new_local_client().table(encoder.empty_ipc(), index="tags", list_flatten="stringify")
+        for record in (_Tagged(id="a"), _Tagged(id="b"), _Tagged(id="a", limits={"x": 1})):
+            table.update(encoder.encode_ipc([record], partial=True))
+            assert (
+                encoder._encode_dumped([record], partial=True).column("tags").to_pylist()
+                == encoder.encode([record], partial=True).column("tags").to_pylist()
+            )
+        assert sorted(row["tags"] for row in table.view().to_records()) == ["a/0", "b/0"]
+
+    def test_the_model_dump_path_warns_of_a_dropped_field_once(self, caplog):
+        class Dumped(_Tagged):
+            def _implicitly_unset(self):
+                return super()._implicitly_unset()
+
+        encoder = PerspectiveTransforms.stringify_lists().encoder(Dumped)
+        assert encoder._attributes is None
+        with caplog.at_level("WARNING"):
+            encoder.encode([Dumped(id="a")], partial=True)
+        assert "dropped" not in caplog.text
+        with caplog.at_level("WARNING"):
+            encoder.encode([Dumped(id="a"), Dumped(id="b", tags=["x"])], partial=True)
+        assert "dropped ['tags']" in caplog.text
 
     @pytest.mark.parametrize("transform", [PerspectiveTransforms.stringify_lists(), PerspectiveTransforms.columns(tags=list[str])])
     def test_a_partial_update_keeps_the_value_of_a_declared_column(self, transform):
@@ -1344,6 +1375,37 @@ class TestPerspectiveTransforms:
         encoder = PerspectiveTransforms.columns(x=Column(int, lambda record: "many")).encoder(_Summarized)
         with pytest.raises(TypeError, match="Column 'x' of _Summarized does not hold its declared type"):
             encoder.encode([_Summarized()])
+
+    def test_a_batch_that_cannot_be_encoded_is_logged_and_passed_over(self, caplog):
+        broken = PerspectiveTransforms.columns(x=Column(int, lambda record: "many")).encoder(_Summarized)
+        good = PspArrowEncoder(_Summarized)
+        table = Server().new_local_client().table(good.empty_ipc())
+        groups = {"orders": [(broken, ["bad"]), (good, ["good"])]}
+        with caplog.at_level("ERROR"):
+            apply_batch({"orders": [_Summarized()]}, groups, {"good": table})
+        assert "Error encoding channel 'orders' for perspective tables ['bad']" in caplog.text
+        assert "Column 'x' of _Summarized does not hold its declared type" in caplog.text
+        assert table.size() == 1
+
+    def test_a_model_that_holds_itself(self, caplog):
+        class Tree(GatewayStruct):
+            name: str = ""
+            parent: "Tree | None" = None
+            children: "list[Tree]" = []
+
+        Tree.model_rebuild()
+        with caplog.at_level("WARNING"):
+            encoder = PspArrowEncoder(Tree)
+        assert encoder.schema.names == ["id", "timestamp", "name"]
+        assert "Tree.parent" in caplog.text and "Tree.children" in caplog.text
+        assert "children" not in psp_schema(Tree) and psp_module.psp_metadata(Tree) == {}
+        assert encoder.encode([Tree(name="a", children=[Tree(name="b")])]).column("name").to_pylist() == ["a"]
+
+    def test_a_docstring_that_looks_like_a_signature_is_kept(self):
+        class Order(GatewayStruct):
+            """Order(s) sent to the market."""
+
+        assert psp_module.psp_metadata(Order) == {"description": "Order(s) sent to the market."}
 
     def test_a_builtin_type_has_no_description(self):
         assert PerspectiveTransforms.batch(_BOOK_SCHEMA, _book_table).encoder(dict).metadata() == {}
@@ -1395,6 +1457,10 @@ class TestPerspectiveTransforms:
         table.update(encoder.encode_ipc([_Book("A", 1.5, [1.0, 2.0])]))
         assert table.view().to_records() == [{"account": "A", "total": 1.5, "legs": "[1.0,2.0]", "n": 2}]
         assert _BOOK_COLUMNS.encoder(_Book, {"legs", "n"}).schema.names == ["account", "total"]
+
+    def test_columns_of_a_dict(self):
+        encoder = PerspectiveTransforms.columns(symbol=str, n=Column(int, lambda record: len(record))).encoder(dict)
+        assert encoder.encode([{"symbol": "A", "other": 1}, {}]).to_pylist() == [{"symbol": "A", "n": 2}, {"symbol": None, "n": 0}]
 
     def test_a_value_of_another_type_names_its_column(self):
         with pytest.raises(TypeError, match="Column 'total' of _Book does not hold its declared type: .*double"):

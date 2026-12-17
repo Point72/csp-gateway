@@ -516,6 +516,9 @@ class MountPerspectiveTables(GatewayModule):
             probe = self._client.table(schema, list_flatten=list_flatten, map_flatten=map_flatten)
             columns = set(probe.columns())
             probe.delete()
+            missing = sorted(set(metadata["columns"]) - columns)
+            if missing:
+                log.info(f"Perspective table {field!r} has no column {missing} to describe, leaving the description out")
             metadata = {**metadata, "columns": {name: column for name, column in metadata["columns"].items() if name in columns}}
         self._table_insts[field] = self._client.table(
             schema, limit, index, name=field, list_flatten=list_flatten, map_flatten=map_flatten, metadata=metadata

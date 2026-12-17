@@ -14,6 +14,7 @@ import pytest
 from csp import ts
 from csp.typing import Numpy1DArray
 from perspective import Server
+from pydantic import Field
 
 from csp_gateway import Column, Gateway, GatewayChannels, GatewayModule, GatewayStruct, MountPerspectiveTables, PerspectiveTransforms, TableConfig
 from csp_gateway.server.modules.web.perspective import _encoder_for, apply_batch
@@ -41,7 +42,7 @@ class _DataOrder:
     account: str
     side: _Side = _Side.BUY
     price: float | None = dataclasses.field(default=None, metadata={"description": "Limit price."})
-    live: bool = True
+    live: Annotated[bool, Field(description="Whether it is working.")] | None = True
     when: datetime | None = None
     day: date | None = None
     tags: list[str] = dataclasses.field(default_factory=list)
@@ -210,12 +211,12 @@ class TestDataclassRows:
         assert rows == [{"name": "a", "inner": {"n": 2}}, {"name": "b", "inner": None}]
 
     def test_metadata(self):
-        described = {"price": "Limit price.", "leg.symbol": "The ticker.", "legs.symbol": "The ticker."}
+        described = {"price": "Limit price.", "live": "Whether it is working.", "leg.symbol": "The ticker.", "legs.symbol": "The ticker."}
         columns = {name: {"description": description} for name, description in described.items()}
         encoder = _encoder_for(_DataOrder, None)
         assert encoder.metadata() == {"description": "An order, as a dataclass.", "columns": columns}
         Server().new_local_client().table(encoder.empty_ipc(), metadata=encoder.metadata(), list_flatten="cartesian")
-        assert _encoder_for(_DataOrder, {"leg", "legs", "price"}).metadata() == {"description": "An order, as a dataclass."}
+        assert _encoder_for(_DataOrder, {"leg", "legs", "price", "live"}).metadata() == {"description": "An order, as a dataclass."}
         assert _encoder_for(_Slotted, None).metadata() == {}
         declared = PerspectiveTransforms.columns(symbol=Column(str, description="Declared."), quantity=str).encoder(_DataLeg)
         assert declared.metadata() == {"columns": {"symbol": {"description": "Declared."}}}
@@ -275,6 +276,14 @@ class TestCspStructRows:
         table.update(encoder.encode_ipc([_CspOrder(account="A", price=2.0)], partial=True))
         (row,) = table.view().to_records()
         assert (row["price"], row["tags"]) == (2.0, "[kept]")
+
+    def test_a_computed_index_is_sent_with_every_partial_update(self):
+        key = Column(str, lambda order: f"{order.account}/{order.price:g}")
+        encoder = PerspectiveTransforms.columns(side=key).encoder(_CspOrder, {"tags", "legs", "sizes"})
+        table = Server().new_local_client().table(encoder.empty_ipc(), index="side")
+        for order in (_CspOrder(account="A", price=1.0), _CspOrder(account="B", price=1.0), _CspOrder(account="A", price=1.0)):
+            table.update(encoder.encode_ipc([order], partial=True))
+        assert sorted(row["side"] for row in table.view().to_records()) == ["A/1", "B/1"]
 
     def test_transforms_apply(self):
         encoder = PerspectiveTransforms.stringify_lists(separator="|", front="", end="").encoder(_CspOrder)
@@ -388,7 +397,11 @@ class TestModule:
 
         assert isinstance(module._encoders["models"], PspArrowEncoder)
         # The table's lists are text, so it has no `legs.symbol` to describe.
-        described = {"price": {"description": "Limit price."}, "leg.symbol": {"description": "The ticker."}}
+        described = {
+            "price": {"description": "Limit price."},
+            "live": {"description": "Whether it is working."},
+            "leg.symbol": {"description": "The ticker."},
+        }
         assert module._table_insts["data_orders"].metadata() == {"description": "An order, as a dataclass.", "columns": described}
         assert module._partial_tables == {"data_orders", "csp_orders"}
         batch = {

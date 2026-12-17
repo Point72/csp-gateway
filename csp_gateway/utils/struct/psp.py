@@ -1,6 +1,7 @@
 import inspect
 import types
 from collections.abc import Callable, Container, Iterable
+from dataclasses import is_dataclass
 from datetime import date, datetime
 from enum import Enum as PyEnum
 from itertools import accumulate
@@ -126,9 +127,13 @@ class Column(NamedTuple):
 
     ``value`` gets the record and returns the cell, or None for a null one. The record is the live
     object, so ``value`` must not change it. Without ``value`` the attribute of the column's name is
-    read, and a record without one has a null cell.
+    read, or the item of that key where the record is a dict, and a record without one has a null cell.
 
     ``description`` is shown by Perspective for the column, as markdown.
+
+    In a partial update to an indexed table, a column that reads the field of its name, as one with no
+    ``value`` does, is left out where the record leaves that field unset. One with a ``value`` is
+    computed and sent whatever the record sets.
     """
 
     type: Any
@@ -136,9 +141,14 @@ class Column(NamedTuple):
     description: str | None = None
 
 
+def _reads_its_field(column: Column) -> bool:
+    """Whether a declared column is the field of its name read another way, and so unset where that field is."""
+    return column.value is None or getattr(column.value, "reads_its_field", False)
+
+
 def _column_reader(name: str, column: Column) -> Callable[[Any], Any]:
-    """What reads a declared column's cell off a record."""
-    return column.value or (lambda record: getattr(record, name, None))
+    """What reads a declared column's cell off a record: its `value`, or else the attribute of its name, or item of a dict."""
+    return column.value or (lambda record: record.get(name) if isinstance(record, dict) else getattr(record, name, None))
 
 
 class _Column(NamedTuple):
@@ -239,10 +249,14 @@ def _list_element_type(cls, name: str):
         return str
 
 
-def _columns(cls, excluded_columns: ExcludedColumns | None, declared: dict[str, Column] | None = None) -> list[_Column]:
+def _columns(
+    cls, excluded_columns: ExcludedColumns | None, declared: dict[str, Column] | None = None, within: frozenset[type] = frozenset()
+) -> list[_Column]:
     """The top level columns of a struct, in field order, after exclusions.
 
     A `declared` column takes the place of the field of its name, or follows the fields if there is none.
+    `within` are the struct types `cls` is held in. A field of one of those, or of `cls` itself, has no
+    column, as an Arrow type cannot hold itself.
     """
     # Pydantic doesn't support fields that start with underscore
     schema = {k: v for k, v in model_metadata(cls, typed=False).items() if not k.startswith("_")}
@@ -294,6 +308,9 @@ def _columns(cls, excluded_columns: ExcludedColumns | None, declared: dict[str, 
         elif issubclass(value, (str, int, float, bool, datetime, date)):
             kind = "scalar"
         elif issubclass(value, BaseModel):
+            if value is cls or value in within:
+                log.warning(f"Field holds the struct type it is in, ignoring in perspective tables: {cls.__name__}.{name}")
+                continue
             kind = "struct"
         else:
             log.warning(f"Type {value} on has no perspective conversion, ignoring in perspective tables: {cls.__name__}.{name}")
@@ -329,12 +346,14 @@ def _arrow_psp_schema(name: str, arrow_type: pyarrow.DataType, out: dict[str, ty
         out[name] = str
 
 
-def _column_descriptions(cls, excluded_columns: ExcludedColumns | None, declared: dict[str, Column] | None = None) -> dict[str, dict[str, str]]:
+def _column_descriptions(
+    cls, excluded_columns: ExcludedColumns | None, declared: dict[str, Column] | None = None, within: frozenset[type] = frozenset()
+) -> dict[str, dict[str, str]]:
     """Each column's `Field(description=...)`, by the name `psp_schema` gives the column."""
     out = {}
-    for column in _columns(cls, excluded_columns, declared):
+    for column in _columns(cls, excluded_columns, declared, within):
         if column.kind == "struct":
-            for name, description in _column_descriptions(column.py, column.sub_excluded).items():
+            for name, description in _column_descriptions(column.py, column.sub_excluded, None, within | {cls}).items():
                 out[f"{column.name}.{name}"] = description
         elif description := _column_description(cls, column):
             out[column.name] = {"description": description}
@@ -366,7 +385,7 @@ def _class_description(cls) -> dict[str, Any]:
     """Perspective's metadata of a table of `cls` from the class alone: its own docstring, as the table's description."""
     doc = cls.__dict__.get("__doc__")
     # Not a builtin's, nor the signature a dataclass with no docstring is given as one.
-    if not doc or cls.__module__ == "builtins" or doc.startswith(f"{cls.__name__}("):
+    if not doc or cls.__module__ == "builtins" or (is_dataclass(cls) and doc == cls.__name__ + str(inspect.signature(cls)).replace(" -> None", "")):
         return {}
     return {"description": inspect.cleandoc(doc)}
 
@@ -389,7 +408,9 @@ def psp_metadata(cls, excluded_columns: ExcludedColumns | None = None, declared:
     return metadata
 
 
-def psp_schema(cls, excluded_columns: ExcludedColumns | None = None, declared: dict[str, Column] | None = None) -> dict[str, type]:
+def psp_schema(
+    cls, excluded_columns: ExcludedColumns | None = None, declared: dict[str, Column] | None = None, within: frozenset[type] = frozenset()
+) -> dict[str, type]:
     """Returns the flattened perspective schema for a class.
 
     Structs become dotted column names, lists become their element type, enums, dicts, maps and unions of
@@ -398,11 +419,12 @@ def psp_schema(cls, excluded_columns: ExcludedColumns | None = None, declared: d
     Args:
         excluded_columns: Columns to exclude from the schema.
         declared: The columns a transform declares, with their types as Arrow types.
+        within: The struct types `cls` is held in: see `_columns`.
     """
     out: dict[str, type] = {}
-    for column in _columns(cls, excluded_columns, declared):
+    for column in _columns(cls, excluded_columns, declared, within):
         if column.kind == "struct":
-            for key, value in psp_schema(column.py, column.sub_excluded).items():
+            for key, value in psp_schema(column.py, column.sub_excluded, None, within | {cls}).items():
                 out[f"{column.name}.{key}"] = value
         elif column.kind == "declared":
             _arrow_psp_schema(column.name, column.declared.type, out)
@@ -467,13 +489,15 @@ class _ArrowSpec(NamedTuple):
     json: frozenset[str] = frozenset()
 
 
-def _arrow_spec(cls, excluded_columns: ExcludedColumns | None, declared: dict[str, Column] | None = None) -> _ArrowSpec:
-    columns = _columns(cls, excluded_columns, declared)
+def _arrow_spec(
+    cls, excluded_columns: ExcludedColumns | None, declared: dict[str, Column] | None = None, within: frozenset[type] = frozenset()
+) -> _ArrowSpec:
+    columns = _columns(cls, excluded_columns, declared, within)
     spec = _ArrowSpec(cls, columns, [], {}, {}, _json_serialized(cls, columns))
     for column in spec.columns:
         fix = None
         if column.kind == "struct":
-            sub = _arrow_spec(column.py, column.sub_excluded)
+            sub = _arrow_spec(column.py, column.sub_excluded, None, within | {cls})
             spec.nested[column.name] = sub
             arrow_type = pyarrow.struct(sub.fields)
             fix = _struct_fixer(sub.fixers) if sub.fixers else None
@@ -638,8 +662,9 @@ class _AttributeColumns:
             if column.name in reads.json
         }
         maybe_unset = getattr(spec.cls, "_maybe_unset_fields", None)
-        # A declared column in place of a field is left out of a partial batch with it, and otherwise computed whatever the record sets.
-        self._maybe_unset = frozenset(maybe_unset()) & set(self._names) if maybe_unset is not None else frozenset()
+        # A declared column that reads its field is left out of a partial batch with it. Any other is computed whatever the record sets.
+        computed = {column.name for column in spec.columns if column.kind == "declared" and not _reads_its_field(column.declared)}
+        self._maybe_unset = frozenset(maybe_unset()) & set(self._names) - computed if maybe_unset is not None else frozenset()
         #: The columns `_psp_native` reads, as it takes them, and their Arrow types.
         self._native = tuple(
             native
@@ -829,8 +854,8 @@ class PspArrowEncoder(PspEncoder):
     update does not carry, and writes a null as a null.
 
     `columns` are those a `PerspectiveTransforms` marker declares, with their types as Arrow types. Each
-    is read off the record by its `Column.value`, whatever path the other columns take. One in place of
-    a field is left out of a partial batch where the first item leaves that field unset.
+    is read off the record by its `Column.value`, whatever path the other columns take. One that reads
+    its field is left out of a partial batch where the first item leaves that field unset: see `Column`.
     """
 
     def __init__(self, cls: type, excluded_columns: ExcludedColumns | None = None, columns: dict[str, Column] | None = None):
@@ -882,11 +907,7 @@ class PspArrowEncoder(PspEncoder):
     def _encode_dumped(self, items: list[Any], partial: bool = False) -> pyarrow.Table:
         """Encode through `model_dump`, for struct types whose attributes could serialize differently."""
         rows = self._dumped_rows(items)
-        unset = set(self.schema.names).difference(rows[0]) if partial and rows else set()
-        implicitly_unset = getattr(items[0], "_implicitly_unset", None) if partial and items and self._columns else None
-        if implicitly_unset is not None:
-            # A declared column is filled in every row, so the field it is in place of says whether the record sets it.
-            unset |= implicitly_unset() & self._columns.keys() & set(self.schema.names)
+        unset = set(self.schema.names).difference(rows[0]) if partial and rows else ()
         if unset and not self._warned_of_dropped:
             self._warn_of_dropped(unset, rows)
         return pyarrow.Table.from_pylist(rows, schema=self._without(unset))
