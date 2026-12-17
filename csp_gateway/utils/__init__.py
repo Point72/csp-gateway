@@ -17,6 +17,9 @@ try:
         PerspectiveTransform,
         PerspectiveTransforms,
         is_gateway_struct_like,
+        json_type,
+        type_adapter_for,
+        type_adapter_of,
     )
     from .web.controls import Controls
 except ImportError as error:

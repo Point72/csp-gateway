@@ -1295,6 +1295,22 @@ A column declared by a transform is described by its `Column`, as in `Column(str
 
 The descriptions leave out excluded columns. A description of a column the table does not have is left out too: with `list_flatten: stringify`, for instance, a list of structs is one text column, and the columns inside it are not there to describe.
 
+### Moving from the struct methods
+
+Earlier releases changed a table through methods on the struct type, which are removed with `PerspectiveUtilityMixin`. Each has a replacement on the channel:
+
+| Removed                                    | In its place                                                                               |
+| ------------------------------------------ | ------------------------------------------------------------------------------------------ |
+| `psp_field_overrides` returning `PspField` | `PerspectiveTransforms.columns(field=Column(type, value))`, where `value` gets the record  |
+| `PspField(arrow_type)` with no `convert`   | `columns(field=arrow_type)`                                                                |
+| `psp_arrow_encoder` adding exclusions      | The table's `excluded_columns`                                                             |
+| `psp_schema` naming the keys of a dict     | `columns(field=pyarrow.struct([...]))`                                                     |
+| `psp_prepare` filling a derived field      | `columns(field=Column(type, value))`, or an `EngineTransforms.node`                        |
+| `psp_metadata`                             | The docstring, `Field(description=...)`, and `Column(..., description=...)`                |
+| `MyStruct.psp_schema()`                    | `psp_schema(MyStruct)` and `PspArrowEncoder(MyStruct)` from `csp_gateway.utils.struct.psp` |
+
+An override applied wherever its struct type was held in another. A `columns` transform applies to the channel's own fields: to change a column inside a nested struct, declare the field that holds it.
+
 ## MountRestRoutes
 
 `MountRestRoutes` enables the [REST API](API).
@@ -1326,7 +1342,7 @@ modules:
 - **mount_send** (`ChannelSelection`): channels to include in send routes
 - **mount_stage** (`ChannelSelection`): channels to include in stage routes (automatically includes channels with `Stage()` annotation or `set_stage` call)
 - **mount_state** (`ChannelSelection`): channels to include in state routes
-- **mount_lookup** (`ChannelSelection`): channels to include in lookup routes. Only `GatewayStruct` records are registered for lookup, so channels of other types, such as plain Pydantic models or `int`, get no lookup route and are not listed.
+- **mount_lookup** (`ChannelSelection`): channels to include in lookup routes. Only `GatewayStruct` records are registered for lookup, so channels of other types, such as plain Pydantic models, dataclasses or `int`, get no lookup route and are not listed.
 - **batch_size** (`int`, default `500`): maximum number of records encoded per JSON batch. Must be positive.
 - **materialize** (`bool`, default `True`): encode the complete JSON response in memory before sending headers, with `Content-Length`. When `False`, stream encoded batches without `Content-Length`.
 

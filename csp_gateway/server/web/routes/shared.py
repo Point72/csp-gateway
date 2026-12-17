@@ -1,4 +1,4 @@
-from typing import Any, get_args, get_origin
+from typing import Annotated, Any, get_args, get_origin
 
 from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, TypeAdapter
@@ -64,6 +64,10 @@ def get_fully_qualified_type_name(model: BaseModel | list[BaseModel] | None) -> 
         args = get_args(model)
         if args:
             model = args[0]
+
+    # A type given with what makes pydantic read it, as `json_type` gives a msgspec.Struct type
+    if get_origin(model) is Annotated:
+        model = get_args(model)[0]
 
     # Get the module and class name
     if hasattr(model, "__module__") and hasattr(model, "__name__"):

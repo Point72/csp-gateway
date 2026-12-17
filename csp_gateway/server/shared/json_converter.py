@@ -19,6 +19,7 @@ from csp_gateway.utils import (
     is_dict_basket,
     is_list_basket,
 )
+from csp_gateway.utils.struct.psp_rows import row_fields
 
 __all__ = (
     "EncodedEngineCycle",
@@ -67,6 +68,17 @@ def read_engine_encoding_json_with_duckdb(channels: ChannelsType, filename: str)
 _PASSTHROUGH_TYPES = frozenset((str, int, float, bool, type(None), datetime))
 
 
+_RECORD_FIELD_NAMES: dict[type, tuple[str, ...]] = {}
+
+
+def _record_field_names(cls: type) -> tuple[str, ...]:
+    """The fields of a record type that is not a pydantic model, or none for any other type."""
+    names = _RECORD_FIELD_NAMES.get(cls)
+    if names is None:
+        names = _RECORD_FIELD_NAMES[cls] = tuple(name for name in row_fields(cls) or () if not name.startswith("_"))
+    return names
+
+
 def _convert_orjson_compatible(obj: Any):
     if type(obj) in _PASSTHROUGH_TYPES:
         return obj
@@ -83,6 +95,10 @@ def _convert_orjson_compatible(obj: Any):
         return {_convert_orjson_compatible(k): _convert_orjson_compatible(v) for k, v in obj.items()}
     if isinstance(obj, (list, set, tuple)):
         return [_convert_orjson_compatible(val) for val in obj]
+    names = _record_field_names(type(obj))
+    if names:
+        # A dataclass, csp.Struct or msgspec.Struct. A field a csp.Struct leaves unset has no attribute, and is left out.
+        return {name: _convert_orjson_compatible(getattr(obj, name)) for name in names if hasattr(obj, name)}
     if isinstance(obj, (PyEnum, CspEnum)):
         return obj.name
     if isinstance(obj, timedelta):
@@ -271,7 +287,7 @@ class JSONConverter(BaseModel):
                 # TODO: ponder how to better do this
                 if self.decode_exclude_fields:
                     for exclude_field in self.decode_exclude_fields:
-                        if exclude_field == "id":
+                        if exclude_field == "id" and hasattr(value, "generate_id"):
                             value.id = value.generate_id()
                         elif exclude_field == "timestamp":
                             value.timestamp = datetime.now(UTC)

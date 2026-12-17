@@ -29,6 +29,7 @@ from csp_gateway.utils import (
     get_dict_basket_value_type,
     get_origin,
     is_dict_basket,
+    json_type,
 )
 
 from .routes import (
@@ -556,8 +557,8 @@ class GatewayWebApp:
         else:
             return None
         if get_origin(typ) is list:
-            return list[get_args(typ)[0]]
-        return typ
+            return list[json_type(get_args(typ)[0])]
+        return json_type(typ)
 
     def add_last_api(self, field: str, version: str | None = None, *, batch_size: int = 500, materialize: bool = True) -> None:
         api_router = self.get_router("last", version)
