@@ -1,0 +1,229 @@
+"""Perspective rows of record types that are not pydantic models.
+
+Dataclasses, `csp.Struct` and `msgspec.Struct` types have fields to read the columns from. Any other
+type has only the columns a `PerspectiveTransforms` marker declares for it.
+"""
+
+import dataclasses
+import sys
+import typing
+from collections.abc import Callable, Container, Iterable
+from enum import Enum as PyEnum
+from logging import getLogger
+from typing import Any, get_args, get_origin
+
+import pyarrow
+from csp import Enum as CspEnum, Struct as CspStruct
+from csp.impl.types.typing_utils import CspTypingUtils
+from pydantic import BaseModel
+
+from .psp import (
+    Column,
+    ExcludedColumns,
+    PspEncoder,
+    _array_builder,
+    _Builder,
+    _class_description,
+    _column_reader,
+    _enum_builder,
+    _get_type_from_optional,
+    _is_excluded,
+    _is_optional,
+    _is_text_union,
+    _json_str,
+    _list_builder,
+    _map_types,
+    _scalar_arrow_type,
+    _strip_annotated,
+    _struct_builder,
+    _text_builder,
+    model_metadata,
+)
+
+__all__ = (
+    "PspRowsEncoder",
+    "row_fields",
+)
+
+log = getLogger(__name__)
+
+_SEQUENCES = (list, set, frozenset, tuple)
+
+
+def row_fields(cls: Any) -> dict[str, Any] | None:
+    """The annotation of each field of a record type, by name, or None for a type whose fields cannot be read.
+
+    Read for pydantic models, dataclasses, `csp.Struct` types and, where msgspec is imported, `msgspec.Struct` types.
+    """
+    if not isinstance(cls, type):
+        return None
+    if issubclass(cls, BaseModel):
+        return model_metadata(cls, typed=True)
+    if issubclass(cls, CspStruct):
+        return dict(cls.metadata(typed=True))
+    if dataclasses.is_dataclass(cls):
+        hints = typing.get_type_hints(cls)
+        return {field.name: hints[field.name] for field in dataclasses.fields(cls)}
+    # Not imported here: a msgspec.Struct type can only reach this once msgspec is.
+    msgspec = sys.modules.get("msgspec")
+    if msgspec is not None and issubclass(cls, msgspec.Struct):
+        return {field.name: field.type for field in msgspec.structs.fields(cls)}
+    return None
+
+
+def _json_builder(values: list[Any]) -> pyarrow.Array:
+    return pyarrow.array([None if value is None else _json_str(value) for value in values], type=pyarrow.string())
+
+
+def _element(annotation: Any) -> tuple[Any, bool] | None:
+    """The element annotation of a list-like annotation and whether it holds numpy arrays, or None for another annotation."""
+    if CspTypingUtils.is_numpy_array_type(annotation):
+        return get_args(annotation)[0], True
+    if get_origin(annotation) in _SEQUENCES or annotation in _SEQUENCES:
+        args = get_args(annotation)
+        return (args[0] if args else str), False
+    return None
+
+
+def _plain(annotation: Any) -> Any:
+    """`annotation` without ``Annotated`` or ``Optional`` around it."""
+    annotation = _strip_annotated(annotation)
+    return _get_type_from_optional(annotation) if _is_optional(annotation) else annotation
+
+
+def _builder(annotation: Any, excluded: ExcludedColumns | None) -> tuple[pyarrow.DataType, _Builder] | None:
+    """The Arrow type of a field and what builds its column from the values of a batch, or None for a field with no column.
+
+    `excluded` are the exclusions inside the field, which only a struct field can have.
+    """
+    if _is_text_union(annotation):
+        return None if excluded else (pyarrow.string(), _text_builder)
+    annotation = _plain(annotation)
+    element = _element(annotation)
+    if element is not None:
+        built = _builder(element[0], excluded)
+        if built is None:
+            return None
+        arrow_type = pyarrow.list_(built[0])
+        return arrow_type, _list_builder(built[1], arrow_type, element[1])
+    if isinstance(annotation, type) and row_fields(annotation) is not None:
+        columns = _RowColumns(annotation, excluded, None)
+        arrow_type = pyarrow.struct(columns.fields)
+        return arrow_type, _struct_builder(columns, arrow_type)
+    if excluded:
+        return None
+    if get_origin(annotation) is dict or annotation is dict:
+        # A dict of scalars is an Arrow map, which Perspective shows as JSON text. Any other dict is serialized here.
+        map_types = _map_types(annotation)
+        if map_types is None:
+            return pyarrow.string(), _json_builder
+        arrow_type = pyarrow.map_(*map(_scalar_arrow_type, map_types))
+        return arrow_type, _array_builder(arrow_type)
+    if not isinstance(annotation, type):
+        return None
+    if issubclass(annotation, (PyEnum, CspEnum)):
+        return pyarrow.string(), _enum_builder(annotation)
+    arrow_type = _scalar_arrow_type(annotation)
+    return None if arrow_type is None else (arrow_type, _array_builder(arrow_type))
+
+
+def list_fields(cls: type) -> list[str]:
+    """The fields of a record type that are lists of scalars or enums."""
+    names = []
+    for name, annotation in (row_fields(cls) or {}).items():
+        element = _element(_plain(annotation))
+        if element is not None:
+            inner = _plain(element[0])
+            if isinstance(inner, type) and (issubclass(inner, (PyEnum, CspEnum)) or _scalar_arrow_type(inner) is not None):
+                names.append(name)
+    return names
+
+
+def _attribute(name: str) -> Callable[[Any], Any]:
+    # With a default, as a `csp.Struct` raises for a field it leaves unset, and a nested record can be None.
+    return lambda record: getattr(record, name, None)
+
+
+class _RowColumns:
+    """Builds the Arrow columns of a record type from its instances' attributes and what its declared columns read."""
+
+    def __init__(self, cls: type, excluded_columns: ExcludedColumns | None, declared: dict[str, Column] | None):
+        declared = declared or {}
+        self.fields: list[pyarrow.Field] = []
+        self._columns: list[tuple[str, Callable[[Any], Any], _Builder]] = []
+        #: The columns read from a field, which a `csp.Struct` record can leave unset.
+        self.from_fields: list[str] = []
+        fields = {name: annotation for name, annotation in (row_fields(cls) or {}).items() if not name.startswith("_")}
+        for name in [*fields, *(name for name in declared if name not in fields)]:
+            excluded = _is_excluded(name, excluded_columns) if excluded_columns else False
+            if excluded is True:
+                continue
+            if name in declared:
+                column = declared[name]
+                read = _column_reader(name, column)
+                self._add(name, column.type, lambda record, read=read: None if record is None else read(record), _array_builder(column.type))
+                continue
+            built = _builder(fields[name], excluded or None)
+            if built is None:
+                log.warning(f"Field has no perspective conversion, ignoring in perspective tables: {cls.__name__}.{name}")
+                continue
+            self._add(name, built[0], _attribute(name), built[1])
+            self.from_fields.append(name)
+        self._cls = cls
+
+    def _add(self, name: str, arrow_type: pyarrow.DataType, read: Callable[[Any], Any], build: _Builder) -> None:
+        self.fields.append(pyarrow.field(name, arrow_type))
+        self._columns.append((name, read, build))
+
+    def arrays(self, records: list[Any], without: Container[str] = ()) -> list[pyarrow.Array]:
+        """One array per column, less those named in `without`; a `None` record is a null row of every column."""
+        out = []
+        for name, read, build in self._columns:
+            if name in without:
+                continue
+            try:
+                out.append(build(list(map(read, records))))
+            except pyarrow.ArrowException as error:
+                raise TypeError(f"Column {name!r} of {self._cls.__name__} does not hold its declared type: {error}") from error
+        return out
+
+
+class PspRowsEncoder(PspEncoder):
+    """Turns records that are not pydantic models into an Arrow table that Perspective flattens itself.
+
+    The columns are the fields `row_fields` reads off the record type, as `PspArrowEncoder` gives them for
+    a pydantic model, with `columns` in place of the fields of their names and after the rest. A type
+    with no fields to read has only `columns`. Every column is built from the records' attributes.
+
+    A `csp.Struct` can leave fields unset, which are null. With `partial`, `encode` leaves out the
+    columns of the fields its first item leaves unset instead, as `PspArrowEncoder` does.
+    """
+
+    def __init__(self, cls: type, excluded_columns: ExcludedColumns | None = None, columns: dict[str, Column] | None = None):
+        self.cls = cls
+        self._rows = _RowColumns(cls, excluded_columns, columns)
+        self._declared = {name: column for name, column in (columns or {}).items() if name in {field.name for field in self._rows.fields}}
+        self.schema = pyarrow.schema(self._rows.fields)
+        self._can_unset = isinstance(cls, type) and issubclass(cls, CspStruct)
+
+    def describe(self) -> str:
+        return f"attribute reader ({len(self._rows.from_fields)} fields, {len(self._declared)} declared columns)"
+
+    def metadata(self) -> dict[str, Any]:
+        """The class docstring as the table's description, and the description of each declared column that has one."""
+        metadata = _class_description(self.cls)
+        # A dataclass with no docstring is given its signature as one.
+        if metadata.get("description", "").startswith(f"{self.cls.__name__}("):
+            del metadata["description"]
+        columns = {name: {"description": column.description} for name, column in self._declared.items() if column.description}
+        if columns:
+            metadata["columns"] = columns
+        return metadata
+
+    def encode(self, items: Iterable[Any], partial: bool = False) -> pyarrow.Table:
+        items = list(items)
+        unset = ()
+        if partial and self._can_unset and items:
+            unset = {name for name in self._rows.from_fields if not hasattr(items[0], name)}
+        schema = pyarrow.schema([field for field in self.schema if field.name not in unset]) if unset else self.schema
+        return pyarrow.Table.from_arrays(self._rows.arrays(items, unset), schema=schema)

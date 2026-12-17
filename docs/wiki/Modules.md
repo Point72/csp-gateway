@@ -1167,9 +1167,60 @@ The serializer `GatewayStruct` comes with does not count, nor does an enum type'
 
 A JSON-only serializer has to return a value of the field's own type, because the column's type comes from the field's annotation: one that formats a `float` as text fails the update, which is logged and dropped. Dates and times are the exception, and may be returned as ISO 8601 text. The serializer is not run on a field the record leaves unset.
 
-### Changing a struct's columns
+### Changing a channel's columns
 
-A table's columns come from the struct type's `psp_arrow_encoder()`. To change them, return a `PspField` per field from `psp_field_overrides`, or pass more `excluded_columns` to the encoder in `psp_arrow_encoder`. A struct type that overrides `psp_schema` has its table created from the columns that returns, in place of the encoder's: Perspective then fills the columns the schema names from each update and drops the rest. That is how to show a dict of scalars as one column per key: set `map_flatten: pivot` for the table and name each key as `<field>.<key>` in `psp_schema`, since an empty table has no keys to make columns of. A table created this way has its index checked against its list columns on the first update, not at startup.
+Declare a transform in the channel's `Annotated` metadata, beside any `State` or `Stage`. A channel takes one:
+
+```python
+from typing import Annotated
+
+from csp import ts
+from csp_gateway import Column, GatewayChannels, PerspectiveTransforms
+
+
+def summarize_legs(order: Order) -> str:
+    return " | ".join(f"{leg.symbol} {leg.quantity:g}" for leg in order.legs)
+
+
+class MyChannels(GatewayChannels):
+    orders: Annotated[ts[Order], PerspectiveTransforms.columns(legs=Column(str, summarize_legs))] = None
+    quotes: Annotated[ts[Quote], PerspectiveTransforms.stringify_lists(separator="|", front="", end="")] = None
+    books: Annotated[ts[Book], PerspectiveTransforms.columns(account=str, total=float)] = None
+```
+
+The marker goes around the time series. `ts[Annotated[Order, ...]]` is refused when the channels class is defined, as csp takes no `Annotated` type for a time series.
+
+| Transform                                            | Gives                                                                                                           |
+| ---------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
+| `columns(name=type, name=Column(type, value))`       | The named columns. A type alone reads the attribute of that name; a `Column`'s `value` gets the record.         |
+| `stringify_lists(separator=",", front="[", end="]")` | Each field that is a list of scalars or enums as one text column. A list of structs is left as it is.           |
+| `batch(schema, build)`                               | The table `build` returns for each batch of records, which must have the columns of the `pyarrow.Schema` given. |
+
+A column's type is a Python type (`str`, `int`, `float`, `bool`, `datetime`, `date`, or a `list` of one), or a `pyarrow.DataType` for anything else: an Arrow struct type gives dotted columns, as a nested struct does.
+
+For a [row type](#row-types) whose fields are read, `columns` takes the place of the fields it names and adds to the rest, which are read as before. For any other type, a plain class included, the columns declared are all the table has. A missing attribute is a null cell. A value that is not of the column's type fails the update, naming the column.
+
+A `Column`'s `value` gets the record itself, not a `model_dump()` of it, so nested structs are struct instances and no pydantic serializer of the field applies. It must not change the record. Excluding a declared column by name, with `excluded_columns`, drops it.
+
+To show a dict field as one column per key, declare it as an Arrow struct of the keys: `columns(tags=pyarrow.struct([("x", pyarrow.int64()), ("y", pyarrow.int64())]))` gives `tags.x` and `tags.y`. To leave a column out, name it in the table's `excluded_columns`.
+
+### Row types
+
+A channel's records, or those in its lists or dict basket, can be of any of these types with no transform. The columns come from the type's fields:
+
+| Type                 | Columns read                                                                                         |
+| -------------------- | ---------------------------------------------------------------------------------------------------- |
+| `GatewayStruct`      | Natively where there is no serializer, as above. Fields a record leaves unset are null.              |
+| pydantic `BaseModel` | As a `GatewayStruct`. This includes ccflow models.                                                   |
+| dataclass            | From the attributes.                                                                                 |
+| `csp.Struct`         | From the attributes. Fields a record leaves unset are null.                                          |
+| `msgspec.Struct`     | From the attributes. `msgspec` is not a dependency of the gateway, and is used only where installed. |
+
+Fields map to columns the same way for each: numbers, text, booleans, dates and times are columns of their own, enums are their names, lists and nested records stay nested for Perspective to flatten, a dict of scalars is a map, and any other dict is JSON text. A field of another type is left out with a warning.
+
+A channel of any other type, a `dict` or a plain class included, needs `PerspectiveTransforms.columns` or `batch` to be shown, and the gateway fails at startup if it is selected for Perspective without one.
+
+Only pydantic models go through the native column reader. On the benchmark's flat record of ten columns, a dataclass, `csp.Struct` or `msgspec.Struct` batch takes three to four times as long to encode as a `GatewayStruct` one, at about 1 µs a record.
 
 ### The native column reader
 
@@ -1199,16 +1250,9 @@ class MyChannels(GatewayChannels):
 - A table made by `server_views` keeps the descriptions of its columns, but has none of its own.
 - A `client-server` table (the default architecture) is shown from a copy in the browser, which has the descriptions of the columns but not of the table. Use the `server` architecture for a table whose own description should show.
 
-To describe a struct type's tables another way, override `psp_metadata`:
+A column declared by a transform is described by its `Column`, as in `Column(str, summarize_legs, description="The legs, one after another.")`. A dataclass, `csp.Struct` or `msgspec.Struct` type gives its docstring as the table's description, and has no column descriptions but those.
 
-```python
-class Order(GatewayStruct):
-    @classmethod
-    def psp_metadata(cls, excluded_columns=None):
-        return {"description": "Orders.", "columns": {"symbol": {"description": "Ticker."}}}
-```
-
-Perspective refuses to create a table described with a column it does not have, and the gateway does not check for that. The default descriptions leave out excluded columns, and name the rest as the default `list_flatten` and `map_flatten` do.
+The descriptions leave out excluded columns, and name the rest as the default `list_flatten` and `map_flatten` do.
 
 ## MountRestRoutes
 

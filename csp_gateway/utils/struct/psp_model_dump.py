@@ -81,21 +81,17 @@ def _filler(spec: _ArrowSpec, own: Callable[[_ArrowSpec], Callable[[dict, Any], 
     return fill
 
 
-def _raw_filler(spec: _ArrowSpec) -> Callable[[dict, Any], None] | None:
-    """Sets the raw overrides of a dumped row from the record's attributes.
+def _declared_filler(spec: _ArrowSpec) -> Callable[[dict, Any], None] | None:
+    """Sets the declared columns of a dumped row from the record."""
+    from .psp import _column_reader
 
-    A cell is filled only where the dumped row has a value, so fields `model_dump` leaves out or None
-    stay null, as they are when reading attributes.
-    """
-    raw = {column.name: column.override.convert for column in spec.columns if column.kind == "override" and column.override.raw}
-    if not raw:
+    readers = {column.name: _column_reader(column.name, column.declared) for column in spec.columns if column.kind == "declared"}
+    if not readers:
         return None
 
     def fill(row: dict, record: Any) -> None:
-        for name, convert in raw.items():
-            if row.get(name) is not None:
-                value = getattr(record, name)
-                row[name] = value if value is None or convert is None else convert(value)
+        for name, read in readers.items():
+            row[name] = read(record)
 
     return fill
 
@@ -186,14 +182,14 @@ def _json_serialized(cls, columns: list[_Column]) -> frozenset[str]:
 
     Not a serializer that writes as text what the column has already: GatewayStruct's of the
     timestamp, and any of an enum that gives its members their names, as csp's, ccflow's and the
-    gateway's do. Nor an overridden column, which its struct type says how to show.
+    gateway's do. Nor a declared column, which its transform says how to show.
     """
     from .base import GatewayStruct
     from .enum_serialization import _enum_name, _serialize_array
 
     try:
         model, fields, definitions = _model_schema(cls) or ({}, {}, {})
-        names = [column.name for column in columns if column.kind != "override" and column.name in fields]
+        names = [column.name for column in columns if column.kind != "declared" and column.name in fields]
         if _json_only(model.get("serialization") or {}):
             return frozenset(names)
         own = (GatewayStruct._serialize_timestamp, CspEnum._serialize, _enum_name, _serialize_array)
@@ -323,6 +319,9 @@ def _check_attribute_reads(spec: _ArrowSpec) -> _AttributeReads | None:
         return None
     dumped, json, raw_dicts = set(), set(), set()
     for column in spec.columns:
+        if column.kind == "declared":
+            # A declared column is read off the record, whatever the field of its name serializes as.
+            continue
         field = fields.get(column.name)
         if field is None or field.get("serialization_exclude") or "serialization_exclude_if" in field:
             return None
@@ -333,9 +332,6 @@ def _check_attribute_reads(spec: _ArrowSpec) -> _AttributeReads | None:
         elif column.kind == "dict":
             if not _runs_python_serializer(field["schema"], definitions) and _RAW_DICT_SCHEMAS.issuperset(_schema_types(field["schema"])):
                 raw_dicts.add(column.name)
-        elif column.kind == "override":
-            # An override is read as it asks to be.
-            continue
         elif _changes_attribute(column, field["schema"], definitions):
             # Enums, text unions and structs are converted from the attribute, so none can be read through `model_dump` by itself.
             if column.kind not in _SERIALIZED_KINDS:
@@ -445,7 +441,7 @@ class _DumpedRows:
     def __init__(self, spec: _ArrowSpec, fix: Callable[[dict | None], dict | None] | None):
         self._fix = fix
         self._fill_json = _filler(spec, _json_filler)
-        self._fill_raw = _filler(spec, _raw_filler)
+        self._fill_declared = _declared_filler(spec)
 
     def __call__(self, items: list[Any]) -> list[dict]:
         rows = [item.model_dump(by_alias=False, warnings=False) for item in items]
@@ -455,7 +451,7 @@ class _DumpedRows:
         if self._fix is not None:
             for row in rows:
                 self._fix(row)
-        if self._fill_raw is not None:
+        if self._fill_declared is not None:
             for row, item in zip(rows, items):
-                self._fill_raw(row, item)
+                self._fill_declared(row, item)
         return rows

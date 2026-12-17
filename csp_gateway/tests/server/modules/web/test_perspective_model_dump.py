@@ -23,9 +23,7 @@ from csp_gateway.tests.server.modules.web.test_perspective import (
     _JsonSerialized,
     _Leaf,
     _ModelSerialized,
-    _RawSummarized,
     _Serialized,
-    _two_parts,
     _Wide,
     _wide_records,
 )
@@ -35,22 +33,6 @@ from csp_gateway.utils.struct.psp import PspArrowEncoder
 
 class _HoldsSerialized(GatewayStruct):
     inner: _Serialized
-
-
-class _RawSerialized(_RawSummarized):
-    """A python serializer on another field, and the whole struct type on the `model_dump` path."""
-
-    @field_serializer("x")
-    def _double(self, value: int) -> int:
-        return value * 2
-
-    def _implicitly_unset(self):
-        return super()._implicitly_unset()
-
-
-class _HoldsRawSerialized(GatewayStruct):
-    inner: _RawSerialized
-    many: list[_RawSerialized] = []
 
 
 class _HoldsJsonLeaf(GatewayStruct):
@@ -149,7 +131,7 @@ class _Blobs(GatewayStruct):
 class TestAttributesMatchModelDump:
     @staticmethod
     def _both(struct_type, records, excluded=None):
-        encoder = struct_type.psp_arrow_encoder(excluded)
+        encoder = PspArrowEncoder(struct_type, excluded)
         return encoder, encoder.encode(records).to_pylist(), encoder._encode_dumped(records).to_pylist()
 
     def test_every_column_kind_matches_model_dump(self):
@@ -196,7 +178,7 @@ class TestAttributesMatchModelDump:
         assert (fast[0]["x"] if cls is _Serialized else fast[0]["inner"]["x"]) == 4
 
     def test_perspective_tables_match(self):
-        encoder = _Wide.psp_arrow_encoder()
+        encoder = PspArrowEncoder(_Wide)
         client = Server().new_local_client()
         options = {"list_flatten": "cartesian", "map_flatten": "stringify_formatted"}
         records = _wide_records()
@@ -210,24 +192,9 @@ class TestAttributesMatchModelDump:
 class TestModelDumpFallback:
     @pytest.mark.parametrize(("record", "shown"), [(_Lowered(), {"side": "red"}), (_Bracketed(), {"label": "<x>"})])
     def test_a_python_serializer_on_an_enum_or_text_union_field_uses_model_dump(self, record, shown):
-        encoder = type(record).psp_arrow_encoder({"id", "timestamp"})
+        encoder = PspArrowEncoder(type(record), {"id", "timestamp"})
         assert encoder._attributes is None
         assert encoder.encode([record]).to_pylist() == [shown]
-
-    def test_raw_override_on_the_model_dump_path(self):
-        encoder = _RawSerialized.psp_arrow_encoder()
-        assert encoder._attributes is None
-        row = encoder.encode([_RawSerialized(x=2, parts=_two_parts())]).to_pylist()[0]
-        assert (row["x"], row["parts"]) == (4, "a RED 1 | b BLUE 2.5")
-
-        encoder = _HoldsRawSerialized.psp_arrow_encoder()
-        assert encoder._attributes is None
-        record = _HoldsRawSerialized(
-            inner=_RawSerialized(x=1, parts=_two_parts()), many=[_RawSerialized(x=5, parts=_two_parts()[1:]), _RawSerialized()]
-        )
-        row = encoder.encode([record]).to_pylist()[0]
-        assert (row["inner"]["x"], row["inner"]["parts"]) == (2, "a RED 1 | b BLUE 2.5")
-        assert [(inner["x"], inner["parts"]) for inner in row["many"]] == [(10, "b BLUE 2.5"), (0, None)]
 
     @pytest.mark.parametrize(
         "record,expected",
@@ -238,7 +205,7 @@ class TestModelDumpFallback:
         ],
     )
     def test_struct_types_attributes_cannot_stand_in_for_use_model_dump(self, record, expected):
-        encoder = type(record).psp_arrow_encoder()
+        encoder = PspArrowEncoder(type(record))
         assert encoder._attributes is None
         row = encoder.encode([record]).to_pylist()[0]
         assert {key: row[key] for key in expected} == expected
@@ -293,7 +260,7 @@ class TestModelDumpFallback:
 class TestJsonOnlySerializers:
     def test_columns_show_what_the_serializer_returns(self):
         own = {"id", "timestamp"}
-        encoder = _JsonSerialized.psp_arrow_encoder({"id": True, "timestamp": True, "leaf": own, "leaves": own})
+        encoder = PspArrowEncoder(_JsonSerialized, {"id": True, "timestamp": True, "leaf": own, "leaves": own})
         record = _JsonSerialized(
             price=1.5,
             when=datetime(2024, 1, 2, 3, 4, 5),
@@ -314,21 +281,21 @@ class TestJsonOnlySerializers:
         ]
 
     def test_the_table_shows_what_the_serializer_returns(self):
-        encoder = _JsonSerialized.psp_arrow_encoder({"scaled", "leaves"})
+        encoder = PspArrowEncoder(_JsonSerialized, {"scaled", "leaves"})
         table = Server().new_local_client().table(encoder.empty_ipc(), index="id")
         table.update(encoder.encode_ipc([_JsonSerialized(id="a", price=1.5, when=datetime(2024, 1, 2), day=date(2024, 1, 2), leaf=_JsonLeaf(n=1.0))]))
         (row,) = table.view().to_records()
         assert (row["price"], row["leaf.n"]) == (150.0, 100.0)
 
     def test_a_serializer_is_not_run_on_a_field_left_unset(self):
-        encoder = _JsonSerialized.psp_arrow_encoder({"timestamp", "scaled", "leaves"})
+        encoder = PspArrowEncoder(_JsonSerialized, {"timestamp", "scaled", "leaves"})
         (row,) = encoder.encode([_JsonSerialized.model_validate({"id": "a", "leaf": {}})]).to_pylist()
         assert (row["price"], row["when"], row["leaf"]["n"]) == (None, None, None)
         partial = encoder.encode([_JsonSerialized.model_validate({"id": "a", "price": 1.0})], partial=True)
         assert partial.to_pylist() == [{"id": "a", "price": 100.0, "leaf": None}]
 
     def test_a_json_only_model_serializer_applies_to_every_column(self):
-        encoder = _JsonModel.psp_arrow_encoder({"id", "timestamp"})
+        encoder = PspArrowEncoder(_JsonModel, {"id", "timestamp"})
         (row,) = encoder.encode([_JsonModel(x=2, leaf=_JsonLeaf(id="a", n=1.0))]).to_pylist()
         assert (row["x"], row["y"]) == (4, 2)
         assert (row["leaf"]["id"], row["leaf"]["n"]) == ("a", 100.0)
@@ -346,12 +313,12 @@ class TestJsonOnlySerializers:
             (_JsonLeaf, [_JsonLeaf(n=2.0), _JsonLeaf()]),
             (_HoldsJsonLeaf, [_HoldsJsonLeaf(leaf=_JsonLeaf(n=3.0))]),
         ):
-            encoder = cls.psp_arrow_encoder()
+            encoder = PspArrowEncoder(cls)
             assert encoder._attributes is not None
             assert encoder.encode(items).to_pylist() == encoder._encode_dumped(items).to_pylist()
 
     def test_a_model_serializer_is_read_through_model_dump(self):
-        assert _JsonModel.psp_arrow_encoder()._attributes is None
+        assert PspArrowEncoder(_JsonModel)._attributes is None
 
     def test_the_serializers_of_timestamps_and_csp_enums_are_not_counted(self):
         spec = psp_module._arrow_spec(_Wide, None)
@@ -389,7 +356,7 @@ class TestJsonOnlySerializers:
         named = core_schema.plain_serializer_function_ser_schema(lambda member: member.name, when_used="json")
         for side in (CcflowSide, self._enum_with(named)):
             cls = self._struct_of(side)
-            encoder = cls.psp_arrow_encoder({"id", "timestamp"})
+            encoder = PspArrowEncoder(cls, {"id", "timestamp"})
             assert encoder._attributes is not None
             records = [cls(side=side.BUY, sides=[side.SELL, side.BUY])]
             assert encoder.encode(records).to_pylist() == encoder._encode_dumped(records).to_pylist() == [{"side": "BUY", "sides": ["SELL", "BUY"]}]
@@ -411,7 +378,7 @@ class TestJsonOnlySerializers:
     def test_an_enum_types_other_serializers_are_still_run(self, serializer, shown):
         side = self._enum_with(serializer)
         cls = self._struct_of(side)
-        encoder = cls.psp_arrow_encoder({"id", "timestamp", "sides"})
+        encoder = PspArrowEncoder(cls, {"id", "timestamp", "sides"})
         assert encoder._attributes is None
         assert encoder.encode([cls(side=side.BUY)]).to_pylist() == [{"side": shown}]
 
@@ -420,7 +387,7 @@ class TestSerializedColumns:
     """Columns with a serializer are dumped for the whole batch in one call, and match `model_dump`."""
 
     def test_a_batch_is_dumped_without_a_model_dump_per_record(self):
-        encoder = _TwiceSerialized.psp_arrow_encoder()
+        encoder = PspArrowEncoder(_TwiceSerialized)
         assert set(encoder._attributes._dumped) == {"a", "b"}
         records = [_TwiceSerialized(a=1, b=1.5, c="x"), _TwiceSerialized(a=2, b=2.5, c="y")]
         expected = encoder._encode_dumped(records).to_pylist()
@@ -431,12 +398,12 @@ class TestSerializedColumns:
 
     def test_a_batch_longer_than_one_call_takes(self, monkeypatch):
         monkeypatch.setattr(model_dump_module, "_SERIALIZE_CHUNK", 2)
-        encoder = _TwiceSerialized.psp_arrow_encoder()
+        encoder = PspArrowEncoder(_TwiceSerialized)
         records = [_TwiceSerialized(a=i, b=i / 2, c=str(i)) for i in range(5)]
         assert encoder.encode(records).to_pylist() == encoder._encode_dumped(records).to_pylist()
 
     def test_records_of_a_subclass_are_dumped_with_their_own_serializers(self):
-        encoder = _TwiceSerialized.psp_arrow_encoder()
+        encoder = PspArrowEncoder(_TwiceSerialized)
         records = [_TwiceSerialized(a=1, b=1.5, c="x"), _ThriceSerialized(a=2, b=2.5, c="y")]
         with patch.object(_TwiceSerialized, "model_dump", autospec=True, side_effect=_TwiceSerialized.model_dump) as model_dump:
             rows = encoder.encode(records).to_pylist()
@@ -449,18 +416,18 @@ class TestSerializedColumns:
         dropped = _SafeSerialized(x=3)
         dropped.__pydantic_fields_set__.discard("x")
         leaves = [_SafeSerialized(x=1), _SafeSerialized(), dropped]
-        encoder = _SafeSerialized.psp_arrow_encoder()
+        encoder = PspArrowEncoder(_SafeSerialized)
         assert encoder._attributes is not None
         assert [row["x"] for row in encoder.encode(leaves).to_pylist()] == [2, None, None]
         assert encoder.encode(leaves).to_pylist() == encoder._encode_dumped(leaves).to_pylist()
 
         holders = [_HoldsSafeSerialized(inner=leaves[0], many=leaves), _HoldsSafeSerialized(), _HoldsSafeSerialized(inner=None, many=[])]
-        encoder = _HoldsSafeSerialized.psp_arrow_encoder()
+        encoder = PspArrowEncoder(_HoldsSafeSerialized)
         assert encoder._attributes is not None
         assert encoder.encode(holders).to_pylist() == encoder._encode_dumped(holders).to_pylist()
 
     def test_an_array_with_a_serializer_is_dumped_for_its_column_only(self):
-        encoder = _Scaled.psp_arrow_encoder({"id", "timestamp"})
+        encoder = PspArrowEncoder(_Scaled, {"id", "timestamp"})
         assert set(encoder._attributes._dumped) == {"arr"}
         records = [_Scaled(), _Scaled(arr=np.array([]))]
         assert encoder.encode(records).to_pylist() == encoder._encode_dumped(records).to_pylist() == [{"arr": [10.0, 20.0]}, {"arr": []}]
@@ -474,7 +441,7 @@ class TestDictColumns:
     """A dict is written as JSON text from the attribute, unless it holds something `model_dump` would change."""
 
     def test_plain_dicts_are_written_without_model_dump(self):
-        encoder = _Blobs.psp_arrow_encoder()
+        encoder = PspArrowEncoder(_Blobs)
         assert set(encoder._attributes._raw_dicts) == {"blob", "blobs"}
         assert set(encoder._attributes._dumped) == {"typed"}
         now = datetime(2026, 11, 16, 12, 0, 0)
@@ -486,7 +453,7 @@ class TestDictColumns:
         expected = encoder._encode_dumped(records).to_pylist()
         with patch.object(_Blobs, "model_dump", side_effect=AssertionError("model_dump")):
             # `typed` is still dumped, so leave it out to show the other two are not.
-            fast = _Blobs.psp_arrow_encoder({"typed"}).encode(records).to_pylist()
+            fast = PspArrowEncoder(_Blobs, {"typed"}).encode(records).to_pylist()
         assert fast == [{key: value for key, value in row.items() if key != "typed"} for row in expected]
         assert encoder.encode(records).to_pylist() == expected
 
@@ -501,7 +468,7 @@ class TestDictColumns:
         ],
     )
     def test_dicts_model_dump_would_change_are_read_through_it(self, value):
-        encoder = _Blobs.psp_arrow_encoder({"typed"})
+        encoder = PspArrowEncoder(_Blobs, {"typed"})
         records = [_Blobs(blob=value, blobs=[value, {"plain": 1}]), _Blobs(blob={"plain": 1})]
 
         def outcome(encode):

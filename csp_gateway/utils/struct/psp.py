@@ -35,10 +35,10 @@ except ImportError:  # pyarrow builds the same columns where the Rust extension 
     _psp_native = None
 
 __all__ = (
+    "Column",
     "ExcludedColumns",
-    "PerspectiveUtilityMixin",
     "PspArrowEncoder",
-    "PspField",
+    "PspEncoder",
     "model_metadata",
     "psp_arrow_type",
     "psp_schema",
@@ -117,27 +117,28 @@ def _get_type_from_optional(t: type):
     return args[0]
 
 
-class PspField(NamedTuple):
-    """How one field of a struct appears in Perspective, in place of the column its type would give.
+class Column(NamedTuple):
+    """One column of a Perspective table, as a `PerspectiveTransforms.columns` marker declares it.
 
-    Returned by a struct type's ``psp_field_overrides``. The field becomes one Arrow column of
-    ``arrow_type``, which Perspective flattens like any other: a struct type gives dotted columns, a
-    list type is subject to the table's ``list_flatten``.
+    ``type`` is a Python type as `psp_arrow_type` reads it, or a ``pyarrow.DataType`` for anything else.
+    Perspective flattens the column like any other: a struct type gives dotted columns, a list type is
+    subject to the table's ``list_flatten``.
 
-    ``convert`` gets the field's value as ``model_dump`` gives it, in python mode, so nested structs
-    arrive as dicts, and only when that value is not None. It returns a value of ``arrow_type``, or
-    None for a null cell. Without ``convert`` the dumped value is used as is.
+    ``value`` gets the record and returns the cell, or None for a null one. The record is the live
+    object, so ``value`` must not change it. Without ``value`` the attribute of the column's name is
+    read, and a record without one has a null cell.
 
-    With ``raw``, ``convert`` gets the value as the attribute holds it instead: nested structs as
-    struct instances, numpy fields as arrays. That skips a ``model_dump`` per record, which is most of
-    what an override costs, and with it any pydantic serializer on the field. The value is the live
-    object, so ``convert`` must not change it. The cell is still null wherever ``model_dump`` would
-    leave the field out or None.
+    ``description`` is shown by Perspective for the column, as markdown.
     """
 
-    arrow_type: pyarrow.DataType
-    convert: Callable[[Any], Any] | None = None
-    raw: bool = False
+    type: Any
+    value: Callable[[Any], Any] | None = None
+    description: str | None = None
+
+
+def _column_reader(name: str, column: Column) -> Callable[[Any], Any]:
+    """What reads a declared column's cell off a record."""
+    return column.value or (lambda record: getattr(record, name, None))
 
 
 class _Column(NamedTuple):
@@ -147,14 +148,14 @@ class _Column(NamedTuple):
     #: The element type for a list field, otherwise the field type.
     py: type
     is_list: bool
-    #: One of "scalar", "dict", "map", "enum", "text", "struct" or "override".
+    #: One of "scalar", "dict", "map", "enum", "text", "struct" or "declared".
     kind: str
     #: Exclusions for the columns of a struct field.
     sub_excluded: ExcludedColumns | None
     #: The key and value types of a "map" field.
     map_types: tuple[type, type] | None = None
-    #: The struct type's own encoding of an "override" field.
-    override: PspField | None = None
+    #: What a transform declares for a "declared" column, with its type as an Arrow type.
+    declared: Column | None = None
 
 
 def _scalar_arrow_type(py: Any) -> pyarrow.DataType | None:
@@ -179,7 +180,7 @@ def _scalar_arrow_type(py: Any) -> pyarrow.DataType | None:
 def psp_arrow_type(annotation: Any) -> pyarrow.DataType | None:
     """The Arrow type the Perspective encoder gives a plain scalar or a list of them, or None for anything else.
 
-    For building a `PspField` from Python types. ``Optional`` and ``Annotated`` wrappers are ignored;
+    For declaring a `Column` from Python types. ``Optional`` and ``Annotated`` wrappers are ignored;
     enums, dicts and structs are not plain scalars.
     """
     annotation = _strip_annotated(annotation)
@@ -238,21 +239,22 @@ def _list_element_type(cls, name: str):
         return str
 
 
-def _columns(cls, excluded_columns: ExcludedColumns | None) -> list[_Column]:
-    """The top level columns of a struct, in field order, after exclusions."""
+def _columns(cls, excluded_columns: ExcludedColumns | None, declared: dict[str, Column] | None = None) -> list[_Column]:
+    """The top level columns of a struct, in field order, after exclusions.
+
+    A `declared` column takes the place of the field of its name, or follows the fields if there is none.
+    """
     # Pydantic doesn't support fields that start with underscore
     schema = {k: v for k, v in model_metadata(cls, typed=False).items() if not k.startswith("_")}
     annotated = {k: v for k, v in model_metadata(cls, typed=True).items() if not k.startswith("_")}
-    overrides_hook = getattr(cls, "psp_field_overrides", None)
-    overrides = overrides_hook(excluded_columns) if overrides_hook is not None else {}
+    declared = declared or {}
     out = []
     for name, value in schema.items():
-        if name in overrides or _is_text_union(annotated[name]):
-            # Partial exclusions of an overridden field are the struct type's to apply, in `psp_field_overrides`.
+        if name in declared or _is_text_union(annotated[name]):
             if excluded_columns and _is_excluded(name, excluded_columns) is True:
                 continue
-            if name in overrides:
-                out.append(_Column(name, object, False, "override", None, override=overrides[name]))
+            if name in declared:
+                out.append(_Column(name, object, False, "declared", None, declared=declared[name]))
             else:
                 out.append(_Column(name, str, False, "text", None))
             continue
@@ -297,6 +299,11 @@ def _columns(cls, excluded_columns: ExcludedColumns | None) -> list[_Column]:
             log.warning(f"Type {value} on has no perspective conversion, ignoring in perspective tables: {cls.__name__}.{name}")
             continue
         out.append(_Column(name, value, is_list, kind, sub_excluded, map_types))
+    out.extend(
+        _Column(name, object, False, "declared", None, declared=column)
+        for name, column in declared.items()
+        if name not in schema and not (excluded_columns and _is_excluded(name, excluded_columns) is True)
+    )
     return out
 
 
@@ -322,54 +329,67 @@ def _arrow_psp_schema(name: str, arrow_type: pyarrow.DataType, out: dict[str, ty
         out[name] = str
 
 
-def _column_descriptions(cls, excluded_columns: ExcludedColumns | None) -> dict[str, dict[str, str]]:
+def _column_descriptions(cls, excluded_columns: ExcludedColumns | None, declared: dict[str, Column] | None = None) -> dict[str, dict[str, str]]:
     """Each column's `Field(description=...)`, by the name `psp_schema` gives the column."""
     out = {}
-    for column in _columns(cls, excluded_columns):
+    for column in _columns(cls, excluded_columns, declared):
         if column.kind == "struct":
             for name, description in _column_descriptions(column.py, column.sub_excluded).items():
                 out[f"{column.name}.{name}"] = description
-        elif description := cls.model_fields[column.name].description:
+        elif description := _column_description(cls, column):
             out[column.name] = {"description": description}
     return out
 
 
-def psp_metadata(cls, excluded_columns: ExcludedColumns | None = None) -> dict[str, Any]:
+def _column_description(cls, column: _Column) -> str | None:
+    """A column's description: its `Column`'s where it is declared with one, else its field's."""
+    if column.declared is not None and column.declared.description:
+        return column.declared.description
+    field = cls.model_fields.get(column.name)
+    return field.description if field is not None else None
+
+
+def _class_description(cls) -> dict[str, Any]:
+    """Perspective's metadata of a table of `cls` from the class alone: its own docstring, as the table's description."""
+    doc = cls.__dict__.get("__doc__")
+    return {"description": inspect.cleandoc(doc)} if doc else {}
+
+
+def psp_metadata(cls, excluded_columns: ExcludedColumns | None = None, declared: dict[str, Column] | None = None) -> dict[str, Any]:
     """Perspective's metadata for a table of `cls`, which its viewer shows and its agent reads.
 
-    The class's own docstring describes the table, and each field's `Field(description=...)` its
-    column, named as `psp_schema` names it: those of a struct field, or of the structs in a list,
+    The class's own docstring describes the table, and each field's `Field(description=...)`, or
+    declared `Column`'s description, its column, named as `psp_schema` names it: those of a struct field, or of the structs in a list,
     under the field's dotted name. Both are markdown. A class or field that says nothing is left out.
 
     Args:
         excluded_columns: Columns to exclude, as given to the encoder.
+        declared: The columns a transform declares, as given to the encoder.
     """
-    metadata: dict[str, Any] = {}
-    doc = cls.__dict__.get("__doc__")
-    if doc:
-        metadata["description"] = inspect.cleandoc(doc)
-    columns = _column_descriptions(cls, excluded_columns)
+    metadata = _class_description(cls)
+    columns = _column_descriptions(cls, excluded_columns, declared)
     if columns:
         metadata["columns"] = columns
     return metadata
 
 
-def psp_schema(cls, excluded_columns: ExcludedColumns | None = None) -> dict[str, type]:
+def psp_schema(cls, excluded_columns: ExcludedColumns | None = None, declared: dict[str, Column] | None = None) -> dict[str, type]:
     """Returns the flattened perspective schema for a class.
 
     Structs become dotted column names, lists become their element type, enums, dicts, maps and unions of
-    strings and enums become `str`, and fields the class overrides follow their `PspField.arrow_type`.
+    strings and enums become `str`, and declared columns follow their `Column.type`.
 
     Args:
         excluded_columns: Columns to exclude from the schema.
+        declared: The columns a transform declares, with their types as Arrow types.
     """
     out: dict[str, type] = {}
-    for column in _columns(cls, excluded_columns):
+    for column in _columns(cls, excluded_columns, declared):
         if column.kind == "struct":
             for key, value in psp_schema(column.py, column.sub_excluded).items():
                 out[f"{column.name}.{key}"] = value
-        elif column.kind == "override":
-            _arrow_psp_schema(column.name, column.override.arrow_type, out)
+        elif column.kind == "declared":
+            _arrow_psp_schema(column.name, column.declared.type, out)
         elif column.kind in ("dict", "map", "enum", "text"):
             out[column.name] = str
         else:
@@ -431,8 +451,8 @@ class _ArrowSpec(NamedTuple):
     json: frozenset[str] = frozenset()
 
 
-def _arrow_spec(cls, excluded_columns: ExcludedColumns | None) -> _ArrowSpec:
-    columns = _columns(cls, excluded_columns)
+def _arrow_spec(cls, excluded_columns: ExcludedColumns | None, declared: dict[str, Column] | None = None) -> _ArrowSpec:
+    columns = _columns(cls, excluded_columns, declared)
     spec = _ArrowSpec(cls, columns, [], {}, {}, _json_serialized(cls, columns))
     for column in spec.columns:
         fix = None
@@ -449,9 +469,9 @@ def _arrow_spec(cls, excluded_columns: ExcludedColumns | None) -> _ArrowSpec:
             arrow_type, fix = pyarrow.string(), _enum_name(column.py)
         elif column.kind == "text":
             arrow_type, fix = pyarrow.string(), _text
-        elif column.kind == "override":
-            # A raw override's `convert` takes the attribute, which a dumped row no longer has: see `_raw_filler`.
-            arrow_type, fix = column.override.arrow_type, None if column.override.raw else column.override.convert
+        elif column.kind == "declared":
+            # A declared column is read off the record, which a dumped row is not: see `_declared_filler`.
+            arrow_type = column.declared.type
         else:
             arrow_type = _scalar_arrow_type(column.py)
         if column.is_list:
@@ -580,21 +600,19 @@ class _AttributeColumns:
         self._getters = {name: itemgetter(name) for name in self._names}
         #: What a None record reads as: a null in every column.
         self._null_row = dict.fromkeys(self._names)
-        raw = [column for column in spec.columns if column.kind == "override" and column.override.raw]
-        self._raw = {column.name: column.override.convert for column in raw}
+        #: What reads each declared column off a record.
+        self._declared = {column.name: _column_reader(column.name, column.declared) for column in spec.columns if column.kind == "declared"}
         #: Dict columns whose JSON text is written from the attribute.
         self._raw_dicts = {
             column.name: _raw_dict_reader(column.name, _list_fixer(_raw_json_str) if column.is_list else _raw_json_str, spec.fixers[column.name])
             for column in spec.columns
             if column.name in reads.raw_dicts
         }
-        #: Columns read through `model_dump`, so the field's serializers apply and an override's `convert` sees
-        #: what the `model_dump` path gives it: the other dict columns, the other overrides, and serialized columns.
+        #: Columns read through `model_dump`, so the field's serializers apply: the other dict columns, and serialized columns.
         self._dumped = {
             column.name: spec.fixers.get(column.name)
             for column in spec.columns
-            if column.name in reads.dumped
-            or (column.kind in ("dict", "override") and column.name not in self._raw and column.name not in self._raw_dicts)
+            if column.name in reads.dumped or (column.kind == "dict" and column.name not in self._raw_dicts)
         }
         #: Columns read through a JSON-mode `model_dump`, with what turns the JSON value into the column's.
         self._json = {
@@ -603,7 +621,8 @@ class _AttributeColumns:
             if column.name in reads.json
         }
         maybe_unset = getattr(spec.cls, "_maybe_unset_fields", None)
-        self._maybe_unset = frozenset(maybe_unset()) & set(self._names) if maybe_unset is not None else frozenset()
+        # A declared column is computed from the record, so it is never one the record leaves unset.
+        self._maybe_unset = frozenset(maybe_unset()) & set(self._names) - self._declared.keys() if maybe_unset is not None else frozenset()
         #: The columns `_psp_native` reads, as it takes them, and their Arrow types.
         self._native = tuple(
             native
@@ -647,8 +666,11 @@ class _AttributeColumns:
             elif name in json:
                 convert, fix = self._json[name]
                 values = [convert(value) for value in json[name]]
+            elif name in self._declared:
+                read, fix = self._declared[name], None
+                values = [None if record is None else read(record) for record in records]
             else:
-                values, fix = values_of(name), self._raw.get(name)
+                values, fix = values_of(name), None
                 if name in self._raw_dicts:
                     read = self._raw_dicts[name]
                     values = [None if value is None else read(value, record) for value, record in zip(values, records)]
@@ -706,7 +728,7 @@ def _attribute_columns(spec: _ArrowSpec) -> _AttributeColumns | None:
     builders = []
     for column, field in zip(spec.columns, spec.fields):
         arrow_type = field.type
-        if column.kind in ("dict", "override") or column.name in reads.dumped or column.name in reads.json:
+        if column.kind in ("dict", "declared") or column.name in reads.dumped or column.name in reads.json:
             builders.append(_array_builder(arrow_type))
             continue
         element_type = arrow_type.value_type if column.is_list else arrow_type
@@ -729,7 +751,43 @@ def _attribute_columns(spec: _ArrowSpec) -> _AttributeColumns | None:
 _ENCODE_CHUNK = 5_000
 
 
-class PspArrowEncoder:
+class PspEncoder:
+    """What `MountPerspectiveTables` feeds a table from: an Arrow schema, and the records of a batch as a table of it.
+
+    A subclass sets ``cls``, the type of its records, and ``schema``, and gives `encode`.
+    """
+
+    cls: type
+    schema: pyarrow.Schema
+
+    def describe(self) -> str:
+        """How records are read, for a log."""
+        return type(self).__name__
+
+    def metadata(self) -> dict[str, Any]:
+        """What Perspective is told of a table of these rows: by default the class docstring, as its description."""
+        return _class_description(self.cls)
+
+    def empty_ipc(self) -> bytes:
+        """An Arrow IPC stream of the schema with no rows, which creates a Perspective table of these rows."""
+        out = pyarrow.BufferOutputStream()
+        with pyarrow.RecordBatchStreamWriter(out, self.schema):
+            pass
+        return out.getvalue().to_pybytes()
+
+    def encode(self, items: Iterable[Any], partial: bool = False) -> pyarrow.Table:
+        raise NotImplementedError
+
+    def encode_ipc(self, items: Iterable[Any], partial: bool = False) -> bytes:
+        """`encode` as an Arrow IPC stream, which Perspective takes as is, so one batch can update several tables."""
+        table = self.encode(items, partial)
+        out = pyarrow.BufferOutputStream()
+        with pyarrow.RecordBatchStreamWriter(out, table.schema) as writer:
+            writer.write_table(table)
+        return out.getvalue().to_pybytes()
+
+
+class PspArrowEncoder(PspEncoder):
     """Turns structs into an Arrow table that Perspective flattens itself.
 
     The Arrow schema keeps nested structs, lists and maps nested. Perspective explodes structs and
@@ -747,12 +805,16 @@ class PspArrowEncoder:
     `partial` it leaves out the columns the first item leaves unset instead, taking the first item
     to set every field the batch does: an indexed table keeps a row's value only for a column the
     update does not carry, and writes a null as a null.
+
+    `columns` are those a `PerspectiveTransforms` marker declares, with their types as Arrow types. Each
+    is read off the record by its `Column.value`, whatever path the other columns take.
     """
 
-    def __init__(self, cls: type, excluded_columns: ExcludedColumns | None = None):
-        spec = _arrow_spec(cls, excluded_columns)
+    def __init__(self, cls: type, excluded_columns: ExcludedColumns | None = None, columns: dict[str, Column] | None = None):
+        spec = _arrow_spec(cls, excluded_columns, columns)
         self.cls = cls
         self._excluded_columns = excluded_columns
+        self._columns = columns
         self.schema = pyarrow.schema(spec.fields)
         self._dumped_rows = _DumpedRows(spec, _struct_fixer(spec.fixers) if spec.fixers else None)
         self._attributes = _attribute_columns(spec)
@@ -764,33 +826,12 @@ class PspArrowEncoder:
             return "slow path, every record through model_dump"
         return self._attributes.describe()
 
-    def table_schema(self) -> bytes | dict[str, type]:
-        """What a Perspective table of these rows is created from.
-
-        The struct type's own `psp_schema` where it overrides it, as Perspective takes it: the columns
-        are then the struct type's to declare. A map shown with `map_flatten="pivot"` needs that, as its
-        keys are columns an empty table cannot give. Otherwise `empty_ipc`.
-        """
-        hook = getattr(self.cls, "psp_schema", None)
-        if getattr(hook, "__func__", None) not in (None, PerspectiveUtilityMixin.psp_schema.__func__):
-            return hook(self._excluded_columns)
-        return self.empty_ipc()
-
-    def empty_ipc(self) -> bytes:
-        """An Arrow IPC stream of the schema with no rows, which creates a Perspective table of these rows."""
-        out = pyarrow.BufferOutputStream()
-        with pyarrow.RecordBatchStreamWriter(out, self.schema):
-            pass
-        return out.getvalue().to_pybytes()
+    def metadata(self) -> dict[str, Any]:
+        """What Perspective is told of the table: see `psp_metadata`."""
+        return psp_metadata(self.cls, self._excluded_columns, self._columns)
 
     def encode(self, items: Iterable[Any], partial: bool = False) -> pyarrow.Table:
         items = list(items)
-        # Only the struct types with a hook of their own, so that a batch of the others is not walked.
-        prepared = {cls for cls in set(map(type, items)) if getattr(cls, "psp_prepare", None) not in (None, PerspectiveUtilityMixin.psp_prepare)}
-        if prepared:
-            for item in items:
-                if type(item) in prepared:
-                    item.psp_prepare()
         if self._attributes is None:
             return self._encode_dumped(items, partial)
         unset = self._attributes.unset(items[0]) if partial and items else ()
@@ -801,14 +842,6 @@ class PspArrowEncoder:
             return pyarrow.Table.from_arrays(self._attributes.arrays(items, unset), schema=schema)
         chunks = [self._attributes.arrays(items[start : start + _ENCODE_CHUNK], unset) for start in range(0, len(items), _ENCODE_CHUNK)]
         return pyarrow.Table.from_arrays([pyarrow.chunked_array(column) for column in zip(*chunks)], schema=schema)
-
-    def encode_ipc(self, items: Iterable[Any], partial: bool = False) -> bytes:
-        """`encode` as an Arrow IPC stream, which Perspective takes as is, so one batch can update several tables."""
-        table = self.encode(items, partial)
-        out = pyarrow.BufferOutputStream()
-        with pyarrow.RecordBatchStreamWriter(out, table.schema) as writer:
-            writer.write_table(table)
-        return out.getvalue().to_pybytes()
 
     def _warn_of_dropped(self, unset: frozenset[str] | set[str], fields_set: Iterable[Iterable[str]]) -> None:
         """Warn, once for this encoder, where a partial batch drops a field its first item leaves unset and a later one sets."""
@@ -830,56 +863,3 @@ class PspArrowEncoder:
         if unset and not self._warned_of_dropped:
             self._warn_of_dropped(unset, rows)
         return pyarrow.Table.from_pylist(rows, schema=self._without(unset))
-
-
-class PerspectiveUtilityMixin:
-    def psp_prepare(self) -> None:
-        """Hook run on each instance just before it is encoded for Perspective, to fill derived fields."""
-
-    @classmethod
-    def psp_schema(cls, excluded_columns: ExcludedColumns | None = None) -> dict[str, type]:
-        """Return the perspective schema.
-
-        A struct type that overrides this has its table created from what it returns, in place of the
-        encoder's Arrow schema: see `PspArrowEncoder.table_schema`.
-
-        Args:
-            excluded_columns: Columns to exclude from the schema.
-        """
-        return psp_schema(cls, excluded_columns)
-
-    @classmethod
-    def psp_field_overrides(cls, excluded_columns: ExcludedColumns | None = None) -> dict[str, PspField]:
-        """Fields of this struct type to show in Perspective differently from what their types give, by name.
-
-        Consulted wherever the struct type is encoded, including as a field of another struct, and by
-        `psp_schema`. A field the exclusions name outright is dropped as usual. Partial exclusions of an
-        overridden field (``{"field": {"sub_column"}}``) are left to the override, which gets the
-        struct type's ``excluded_columns`` here.
-
-        An override is read through pydantic's serializer, which costs far more than the
-        column itself. Where the field's attribute is what ``convert`` should see, ``PspField(...,
-        raw=True)`` reads that instead.
-
-        Args:
-            excluded_columns: The struct type's columns to exclude, as given to its encoder.
-        """
-        return {}
-
-    @classmethod
-    def psp_metadata(cls, excluded_columns: ExcludedColumns | None = None) -> dict[str, Any]:
-        """What Perspective is told of this struct type's tables: `{"description": ..., "columns": {name: {"description": ...}}}`.
-
-        By default the class docstring and each field's ``Field(description=...)``, fields of nested
-        structs by dotted column name. Override to describe a table another way. Perspective refuses
-        a table described with a column it does not have.
-
-        Args:
-            excluded_columns: The struct type's columns to exclude, as given to its encoder.
-        """
-        return psp_metadata(cls, excluded_columns)
-
-    @classmethod
-    def psp_arrow_encoder(cls, excluded_columns: ExcludedColumns | None = None) -> PspArrowEncoder:
-        """Return the encoder that turns instances into an Arrow table for Perspective."""
-        return PspArrowEncoder(cls, excluded_columns)

@@ -7,6 +7,7 @@ from enum import Enum as PyEnum
 from logging import getLogger
 from typing import (
     TYPE_CHECKING,
+    Annotated,
     Any,
     NamedTuple,
     TypeVar,
@@ -162,6 +163,35 @@ def _get_ts_pydantic_field_type(outer_type):
                 )
 
 
+def _annotated_within(typ) -> tuple | None:
+    """The metadata of the first ``Annotated`` in `typ` or its arguments, if there is one."""
+    if get_origin(typ) is Annotated:
+        return get_args(typ)[1:]
+    for arg in get_args(typ):
+        found = _annotated_within(arg)
+        if found is not None:
+            return found
+    return None
+
+
+def _reject_annotated_ts_types(name: str, field: str, annotation) -> None:
+    """Raise for a channel declared ``ts[Annotated[T, marker]]``: markers go around the ``ts``, as ``Annotated[ts[T], marker]``.
+
+    csp takes no ``Annotated`` type for a time series, and says so without naming the channel.
+    """
+    if isTsType(annotation):
+        metadata = _annotated_within(annotation.typ)
+        if metadata is not None:
+            markers = ", ".join(map(repr, metadata))
+            raise TypeError(
+                f"{name}.{field} is declared with Annotated inside ts[...], which csp does not accept. "
+                f"Put the markers around the time series instead: Annotated[ts[...], {markers}]"
+            )
+    elif not isinstance(annotation, str):
+        for arg in get_args(annotation)[:1] if get_origin(annotation) is Annotated else get_args(annotation):
+            _reject_annotated_ts_types(name, field, arg)
+
+
 def _remove_field_attributes(cls, processed_classes: set[type[BaseModel]]) -> None:
     processed_classes.add(cls)
 
@@ -189,6 +219,9 @@ class ChannelsMetaclass(ModelMetaclass):
         modified_bases = set()
         for base in bases:
             _remove_field_attributes(base, modified_bases)
+
+        for field, annotation in namespace.get("__annotations__", {}).items():
+            _reject_annotated_ts_types(name, field, annotation)
 
         cls = super().__new__(mcs, name, bases, namespace, **kwargs)
         for base in modified_bases:
@@ -1466,6 +1499,12 @@ class Channels(BaseModel, metaclass=ChannelsMetaclass):
 
     def override(self, field: str, value: Any) -> None:
         raise NotImplementedError()
+
+    @classmethod
+    def markers(cls, field: str, kind: type) -> list:
+        """The markers of type `kind` in a channel's ``Annotated`` metadata, in the order declared."""
+        info = cls.model_fields.get(field)
+        return [meta for meta in info.metadata if isinstance(meta, kind)] if info is not None else []
 
     @classmethod
     def fields(cls) -> list[str]:

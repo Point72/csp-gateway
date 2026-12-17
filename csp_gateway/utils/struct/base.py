@@ -11,7 +11,7 @@ from pydantic_core import SchemaSerializer, core_schema
 from ..exceptions import LookupConflict
 from ..id_generator import get_counter
 from .enum_serialization import enum_names_annotation
-from .psp import PerspectiveUtilityMixin, model_metadata
+from .psp import model_metadata
 
 IdType = str
 
@@ -456,7 +456,7 @@ class GatewayPydanticMixin:
         )
 
 
-GatewayStructMixins = (GatewayLookupMixin, GatewayPydanticMixin, PerspectiveUtilityMixin)
+GatewayStructMixins = (GatewayLookupMixin, GatewayPydanticMixin)
 
 
 def _to_naive_utc(value: datetime) -> datetime:
@@ -476,7 +476,7 @@ class GatewayStruct(
     """Convenience class composing the gateway mixins with a pydantic `BaseModel`.
 
     Provides id/timestamp fields, lookup/registry utilities, and pydantic
-    integration, plus Perspective utilities.
+    integration.
 
     Deliberately a plain pydantic model rather than ccflow's `BaseModel`: a struct is data on the
     wire, so it wants neither the registry integration nor the ``type_`` discriminator that ccflow
@@ -812,8 +812,7 @@ def is_gateway_struct_like(cls) -> bool:
     """Strict check: requires all gateway mixins and a pydantic `BaseModel`.
 
     Returns True only if `cls` is a `BaseModel` subclass AND also
-    subclasses `GatewayLookupMixin`, `GatewayPydanticMixin`, and
-    `PerspectiveUtilityMixin`.
+    subclasses `GatewayLookupMixin` and `GatewayPydanticMixin`.
     """
     if not isinstance(cls, type):
         return False
@@ -821,12 +820,7 @@ def is_gateway_struct_like(cls) -> bool:
     if issubclass(cls, GatewayStruct):
         return True
     try:
-        return (
-            issubclass(cls, BaseModel)
-            and issubclass(cls, GatewayLookupMixin)
-            and issubclass(cls, GatewayPydanticMixin)
-            and issubclass(cls, PerspectiveUtilityMixin)
-        )
+        return issubclass(cls, BaseModel) and issubclass(cls, GatewayLookupMixin) and issubclass(cls, GatewayPydanticMixin)
     except TypeError:
         return False
 

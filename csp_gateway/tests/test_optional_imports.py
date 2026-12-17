@@ -143,3 +143,24 @@ def test_publisher_exports_allow_missing_sdk(sdk, publishers):
 
     assert result.returncode == 0, result.stderr
     assert result.stdout == "OK\n"
+
+
+def test_msgspec_is_not_imported_by_the_gateway():
+    result = _run_python(
+        """
+        import sys
+        import warnings
+
+        warnings.simplefilter("ignore")
+
+        import csp_gateway
+        from csp_gateway.utils.struct.psp_rows import row_fields
+
+        class Plain:
+            pass
+
+        assert row_fields(Plain) is None
+        assert "msgspec" not in sys.modules, "msgspec was imported"
+        """
+    )
+    assert result.returncode == 0, result.stderr

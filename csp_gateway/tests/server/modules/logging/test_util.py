@@ -16,6 +16,7 @@ from csp_gateway.server.modules.logging.util import (
     OpsGenieLevel,
 )
 from csp_gateway.utils.struct.base import GatewayStruct
+from csp_gateway.utils.struct.psp import PspArrowEncoder
 
 
 # Mocking GatewayStruct for simplicity
@@ -274,7 +275,7 @@ def test_monitoring_event_class_methods():
     event_dict = event.to_dict()
     assert event_dict["title"] == "Test Event"
     assert event_dict["text"] == "This is a test event"
-    encoder = MonitoringEvent.psp_arrow_encoder()
+    encoder = PspArrowEncoder(MonitoringEvent)
     assert encoder.schema.field("tags").type == pyarrow.map_(pyarrow.string(), pyarrow.string())
     assert encoder.encode([event])["tags"].to_pylist() == [[("env", "test"), ("monitoring_id", "event_id")]]
 
@@ -292,7 +293,7 @@ def test_monitoring_metric_class_methods():
     assert metric_dict["metric"] == "test_metric"
     assert metric_dict["type"] == "gauge"
     assert metric_dict["points"][0][1] == 1.0
-    assert MonitoringMetric.psp_arrow_encoder().encode([metric])["tags"].to_pylist() == [[("env", "test"), ("monitoring_id", "metric_id")]]
+    assert PspArrowEncoder(MonitoringMetric).encode([metric])["tags"].to_pylist() == [[("env", "test"), ("monitoring_id", "metric_id")]]
 
 
 @patch("opsgenie_sdk.CreateAlertPayload")

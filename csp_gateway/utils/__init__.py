@@ -8,12 +8,14 @@ try:
     from .fastapi import query_json
     from .id_generator import get_counter
     from .struct import (
+        Column,
         GatewayLookupMixin,
         GatewayPydanticMixin,
         GatewayStruct,
         GatewayStructMixins,
         IdType,
-        PerspectiveUtilityMixin,
+        PerspectiveTransform,
+        PerspectiveTransforms,
         is_gateway_struct_like,
     )
     from .web.controls import Controls
