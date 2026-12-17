@@ -68,10 +68,13 @@ class _BatchEncoder(PspEncoder):
 
     def encode(self, items, partial: bool = False) -> pyarrow.Table:
         table = self._build(list(items))
-        if self._dropped:
-            table = table.drop_columns(self._dropped)
-        if table.schema.names != self.schema.names:
-            raise TypeError(f"Batch of {self.cls.__name__} has columns {table.schema.names}, and is declared with {self.schema.names}")
+        if not isinstance(table, pyarrow.Table):
+            raise TypeError(f"Batch of {self.cls.__name__} was built as {type(table).__name__}, and has to be a pyarrow.Table")
+        dropped = [name for name in self._dropped if name in table.schema.names]
+        if dropped:
+            table = table.drop_columns(dropped)
+        if not table.schema.equals(self.schema):
+            raise TypeError(f"Batch of {self.cls.__name__} was built with the schema\n{table.schema}\nand is declared with\n{self.schema}")
         return table
 
 

@@ -26,6 +26,7 @@ from csp_gateway import (
     GatewayModule,
     GatewayStruct,
     MountPerspectiveTables,
+    PerspectiveTransform,
     PerspectiveTransforms,
     Stage,
     State,
@@ -1304,12 +1305,49 @@ class TestPerspectiveTransforms:
         table = Server().new_local_client().table(encoder.empty_ipc())
         assert (table.schema()["limits.low"], table.schema()["limits.high"]) == ("float", "float")
 
-    def test_a_column_is_sent_where_its_field_is_unset(self):
-        encoder = PerspectiveTransforms.columns(tags=Column(str, lambda record: "none" if record.tags is None else ",".join(record.tags))).encoder(
-            _Tagged
+    def test_a_column_in_place_of_an_unset_field_is_left_out_of_a_partial_batch(self):
+        joined = Column(str, lambda record: "none" if record.tags is None else ",".join(record.tags))
+        encoder = PerspectiveTransforms.columns(tags=joined, n=Column(int, lambda record: len(record.tags or ()))).encoder(_Tagged)
+        records = [_Tagged(id="a"), _Tagged(id="b", tags=["x"])]
+        assert encoder.encode(records).column("tags").to_pylist() == ["none", "x"]
+        partial = encoder.encode(records, partial=True)
+        # The column that is no field is computed whatever the record sets.
+        assert "tags" not in partial.column_names and partial.column("n").to_pylist() == [0, 1]
+        assert encoder._encode_dumped(records, partial=True).column_names == partial.column_names
+        assert encoder.encode(records[::-1], partial=True).column("tags").to_pylist() == ["x", "none"]
+
+    @pytest.mark.parametrize("transform", [PerspectiveTransforms.stringify_lists(), PerspectiveTransforms.columns(tags=list[str])])
+    def test_a_partial_update_keeps_the_value_of_a_declared_column(self, transform):
+        encoder = transform.encoder(_Tagged)
+        table = Server().new_local_client().table(encoder.empty_ipc(), index="id", list_flatten="stringify")
+        table.update(encoder.encode_ipc([_Tagged(id="a", tags=["kept"], limits={"x": 1})], partial=True))
+        table.update(encoder.encode_ipc([_Tagged(id="a", limits={"x": 2})], partial=True))
+        (row,) = table.view().to_records()
+        assert row["tags"] in ("[kept]", '["kept"]') and row["limits"] == '{"x":2}'
+
+    def test_a_described_column_that_perspective_flattens(self):
+        class Keyed(GatewayStruct):
+            tags: dict = Field(default_factory=dict, description="The tags.")
+            name: str = Field("", description="The name.")
+
+        struct = pyarrow.struct([("x", pyarrow.int64())])
+        columns = PerspectiveTransforms.columns(
+            tags=struct, legs=Column(pyarrow.list_(struct), lambda record: [], description="Legs."), n=Column(int, description="N.")
         )
-        table = encoder.encode([_Tagged(id="a"), _Tagged(id="b", tags=["x"])], partial=True)
-        assert table.column("tags").to_pylist() == ["none", "x"]
+        for cls in (Keyed, _Book):
+            encoder = columns.encoder(cls)
+            described = {"name": {"description": "The name."}, "n": {"description": "N."}} if cls is Keyed else {"n": {"description": "N."}}
+            assert encoder.metadata()["columns"] == described
+            Server().new_local_client().table(encoder.empty_ipc(), metadata=encoder.metadata())
+
+    def test_a_declared_value_of_another_type_names_its_column(self):
+        encoder = PerspectiveTransforms.columns(x=Column(int, lambda record: "many")).encoder(_Summarized)
+        with pytest.raises(TypeError, match="Column 'x' of _Summarized does not hold its declared type"):
+            encoder.encode([_Summarized()])
+
+    def test_a_builtin_type_has_no_description(self):
+        assert PerspectiveTransforms.batch(_BOOK_SCHEMA, _book_table).encoder(dict).metadata() == {}
+        assert PerspectiveTransforms.columns(v=Column(float, lambda value: value)).encoder(float).metadata() == {}
 
     def test_columns_on_the_model_dump_path(self):
         class Serialized(_Summarized):
@@ -1371,10 +1409,30 @@ class TestPerspectiveTransforms:
         assert slim.schema.names == ["account"]
         assert slim.encode([_Book("A", 1.5)]).to_pylist() == [{"account": "A"}]
 
-    def test_a_batch_of_other_columns_is_refused(self):
-        encoder = PerspectiveTransforms.batch(pyarrow.schema([("account", pyarrow.string())]), _book_table).encoder(_Book)
-        with pytest.raises(TypeError, match=r"Batch of _Book has columns \['account', 'total'\]"):
+    @pytest.mark.parametrize(
+        ("schema", "build", "match"),
+        [
+            (
+                [("account", pyarrow.string())],
+                _book_table,
+                "Batch of _Book was built with the schema\naccount: string\ntotal: double\nand is declared",
+            ),
+            (
+                [("account", pyarrow.string()), ("total", pyarrow.string())],
+                _book_table,
+                "total: double\nand is declared with\naccount: string\ntotal: string",
+            ),
+            (_BOOK_SCHEMA, lambda books: _book_table(books).to_batches()[0], "was built as RecordBatch, and has to be a pyarrow.Table"),
+        ],
+    )
+    def test_a_batch_of_another_schema_is_refused(self, schema, build, match):
+        encoder = PerspectiveTransforms.batch(pyarrow.schema(schema), build).encoder(_Book)
+        with pytest.raises(TypeError, match=match):
             encoder.encode([_Book("A", 1.5)])
+
+    def test_a_batch_function_can_leave_out_an_excluded_column(self):
+        slim = PerspectiveTransforms.batch(_BOOK_SCHEMA, lambda books: _book_table(books).drop_columns(["total"])).encoder(_Book, {"total"})
+        assert slim.encode([_Book("A", 1.5)]).to_pylist() == [{"account": "A"}]
 
     def test_stringify_lists(self):
         encoder = PerspectiveTransforms.stringify_lists().encoder(_Tagged)
@@ -1411,6 +1469,9 @@ class TestPerspectiveTransforms:
         assert schemas["slim_books"] == {"account": "string", "total": "float", "n": "integer"}
         assert module._table_insts["books"].metadata() == {"description": "A book of positions, of no base class."}
         assert _TransformedChannels.markers("stateful", State) and _TransformedChannels.markers("books", State) == []
+        assert _TransformedChannels.markers("books", PerspectiveTransform) == [_BOOK_COLUMNS]
+        assert [type(marker) for marker in _TransformedChannels.markers("stateful", (State, Stage))] == [State, Stage]
+        assert _TransformedChannels.markers("not_a_channel", State) == []
 
         apply_batch({"books": [_Book("A", 1.5, [1.0])]}, module._channel_groups, module._table_insts)
         assert module._table_insts["books"].view().to_records() == [{"account": "A", "total": 1.5, "legs": "[1.0]", "n": 1}]
@@ -1432,6 +1493,11 @@ class TestPerspectiveTransforms:
         gateway = Gateway(modules=[module], channels=_RefusedChannels())
         with pytest.raises(error, match=match):
             csp.run(gateway.graph, starttime=datetime(2023, 1, 1), endtime=timedelta(1))
+
+    def test_markers_inside_the_time_series_are_refused_in_text_annotations(self):
+        namespace = {"__annotations__": {"channel": "ts[Annotated[_Summarized, _SUMMARY]]", "later": "ts[NotDefinedYet]"}, "__module__": __name__}
+        with pytest.raises(TypeError, match=r"Inner.channel is declared with Annotated inside ts\[\.\.\.\]"):
+            type("Inner", (GatewayChannels,), {**namespace, "channel": None})
 
     @pytest.mark.parametrize(
         "annotation",
@@ -1832,9 +1898,16 @@ class TestTableMetadata:
         assert self._table(PspArrowEncoder(_Described), None).metadata() == {}
         assert self._table({"a": "integer"}, {"description": "Plain."}).metadata() == {"description": "Plain."}
 
-    def test_perspective_refuses_a_description_of_a_column_the_table_does_not_have(self):
+    def test_a_description_of_a_column_the_table_does_not_have_is_left_out(self):
+        metadata = psp_module.psp_metadata(_Described)
         with pytest.raises(PerspectiveError, match='has no column "price"'):
-            self._table(PspArrowEncoder(_Described, {"price"}), psp_module.psp_metadata(_Described))
+            Server().new_local_client().table(PspArrowEncoder(_Described, {"price"}).empty_ipc(), metadata=metadata)
+        table = self._table(PspArrowEncoder(_Described, {"price"}), metadata)
+        assert table.metadata() == psp_module.psp_metadata(_Described, {"price"})
+        # A list of structs is one text column when stringified, with no columns inside it to describe.
+        stringified = self._table(PspArrowEncoder(_Described), metadata, list_flatten="stringify")
+        assert "venues.name" not in stringified.metadata()["columns"] and "venue.name" in stringified.metadata()["columns"]
+        assert stringified.get_client().get_hosted_table_names() == ["t"]
 
     def test_a_declared_column_can_be_described(self):
         transform = PerspectiveTransforms.columns(size=Column(str, lambda record: f"{record.size:,}", description="Shares, formatted."))
@@ -1918,7 +1991,7 @@ class TestModuleEdgeCases:
     def test_dict_basket_channel_without_keys_has_no_row_type(self):
         channels = SimpleNamespace(get_channel=lambda *args: {})
         with pytest.raises(ValueError, match="No keys defined for dict basket channel empty_basket"):
-            MountPerspectiveTables._row_type(channels, "empty_basket")
+            MountPerspectiveTables()._source(channels, "empty_basket")
 
     def test_additional_table_with_its_own_exclusions(self):
         from csp_gateway.server.modules.web.perspective import AdditionalTableConfig

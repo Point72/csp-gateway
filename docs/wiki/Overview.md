@@ -145,7 +145,7 @@ Any `GatewayModule` (and its underlying `csp` nodes or graphs) can access this d
 > [!NOTE]
 >
 > The REST API, websockets, and staging serve channels of `GatewayStruct` and of plain Pydantic `BaseModel` types.
-> Only `GatewayStruct` records can be looked up by `id` or recorded in JSON snapshots, and Perspective tables need `GatewayStruct` channels, so leave other channels out of their `channel_selection`.
+> Only `GatewayStruct` records can be looked up by `id` or recorded in JSON snapshots. Perspective tables take [more record types](Modules#row-types), and any type whose columns the channel declares.
 > `GatewayStruct` is a union of [`csp.Struct`](https://github.com/Point72/csp/wiki/csp.Struct-API) and Pydantic `BaseModel`. It provides the performance and `csp` integration benefits of `csp.Struct`, while having the type validation properties of a Pydantic `BaseModel`.
 
 Recall from above:

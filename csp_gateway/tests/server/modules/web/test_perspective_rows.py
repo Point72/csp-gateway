@@ -1,6 +1,7 @@
 """Tests of `csp_gateway.utils.struct.psp_rows`: Perspective rows of record types that are not pydantic models."""
 
 import dataclasses
+import time
 from datetime import UTC, date, datetime, timedelta
 from enum import Enum
 from typing import Annotated
@@ -14,7 +15,7 @@ from csp import ts
 from csp.typing import Numpy1DArray
 from perspective import Server
 
-from csp_gateway import Column, Gateway, GatewayChannels, GatewayStruct, MountPerspectiveTables, PerspectiveTransforms, TableConfig
+from csp_gateway import Column, Gateway, GatewayChannels, GatewayModule, GatewayStruct, MountPerspectiveTables, PerspectiveTransforms, TableConfig
 from csp_gateway.server.modules.web.perspective import _encoder_for, apply_batch
 from csp_gateway.utils.struct.psp import PspArrowEncoder
 from csp_gateway.utils.struct.psp_rows import PspRowsEncoder, row_fields
@@ -29,7 +30,7 @@ class _Side(Enum):
 
 @dataclasses.dataclass
 class _DataLeg:
-    symbol: str
+    symbol: str = dataclasses.field(default="", metadata={"description": "The ticker."})
     quantity: float = 0.0
 
 
@@ -39,7 +40,7 @@ class _DataOrder:
 
     account: str
     side: _Side = _Side.BUY
-    price: float | None = None
+    price: float | None = dataclasses.field(default=None, metadata={"description": "Limit price."})
     live: bool = True
     when: datetime | None = None
     day: date | None = None
@@ -68,14 +69,14 @@ class _CspOrder(csp.Struct):
     account: str
     side: _Side
     price: float
-    tags: list[str]
+    tags: [str]
     leg: _CspLeg
     legs: list[_CspLeg]
     sizes: Numpy1DArray[float]
 
 
 class _SpecLeg(msgspec.Struct):
-    symbol: str
+    symbol: Annotated[str, msgspec.Meta(description="The ticker.")]
     quantity: float = 0.0
 
 
@@ -90,6 +91,13 @@ class _SpecOrder(msgspec.Struct):
 
 class _Undocumented:
     pass
+
+
+@dataclasses.dataclass
+class _Node:
+    name: str
+    parent: "_Node | None" = None
+    children: "list[_Node]" = dataclasses.field(default_factory=list)
 
 
 @dataclasses.dataclass
@@ -110,7 +118,7 @@ class TestRowFields:
     def test_the_fields_of_each_record_type(self):
         assert list(row_fields(_DataLeg)) == ["symbol", "quantity"]
         assert row_fields(_CspLeg) == {"symbol": str, "quantity": float}
-        assert row_fields(_SpecLeg) == {"symbol": str, "quantity": float}
+        assert list(row_fields(_SpecLeg)) == ["symbol", "quantity"]
         assert row_fields(_Inner).keys() == {"id", "timestamp", "n"}
         # A dataclass's annotations are resolved, as a forward reference is here.
         assert row_fields(_HoldsStruct)["inner"] == _Inner | None
@@ -202,10 +210,18 @@ class TestDataclassRows:
         assert rows == [{"name": "a", "inner": {"n": 2}}, {"name": "b", "inner": None}]
 
     def test_metadata(self):
-        assert _encoder_for(_DataOrder, None).metadata() == {"description": "An order, as a dataclass."}
-        assert _encoder_for(_DataLeg, None).metadata() == {}
-        described = PerspectiveTransforms.columns(symbol=Column(str, description="The ticker.")).encoder(_DataLeg)
-        assert described.metadata() == {"columns": {"symbol": {"description": "The ticker."}}}
+        described = {"price": "Limit price.", "leg.symbol": "The ticker.", "legs.symbol": "The ticker."}
+        columns = {name: {"description": description} for name, description in described.items()}
+        encoder = _encoder_for(_DataOrder, None)
+        assert encoder.metadata() == {"description": "An order, as a dataclass.", "columns": columns}
+        Server().new_local_client().table(encoder.empty_ipc(), metadata=encoder.metadata(), list_flatten="cartesian")
+        assert _encoder_for(_DataOrder, {"leg", "legs", "price"}).metadata() == {"description": "An order, as a dataclass."}
+        assert _encoder_for(_Slotted, None).metadata() == {}
+        declared = PerspectiveTransforms.columns(symbol=Column(str, description="Declared."), quantity=str).encoder(_DataLeg)
+        assert declared.metadata() == {"columns": {"symbol": {"description": "Declared."}}}
+        spec = {"leg.symbol": {"description": "The ticker."}, "legs.symbol": {"description": "The ticker."}}
+        assert _encoder_for(_SpecOrder, None).metadata() == {"columns": spec}
+        assert _encoder_for(_HoldsStruct, None).metadata() == {}
 
     def test_a_value_of_another_type_names_its_column(self):
         with pytest.raises(TypeError, match="Column 'quantity' of _DataLeg does not hold its declared type"):
@@ -252,6 +268,14 @@ class TestCspStructRows:
         (row,) = psp_table.view().to_records()
         assert (row["price"], row["tags"]) == (2.0, '["kept"]')
 
+    def test_a_partial_update_keeps_the_value_of_a_declared_column(self):
+        encoder = PerspectiveTransforms.stringify_lists().encoder(_CspOrder)
+        table = Server().new_local_client().table(encoder.empty_ipc(), index="account", list_flatten="stringify")
+        table.update(encoder.encode_ipc([_CspOrder(account="A", price=1.0, tags=["kept"])], partial=True))
+        table.update(encoder.encode_ipc([_CspOrder(account="A", price=2.0)], partial=True))
+        (row,) = table.view().to_records()
+        assert (row["price"], row["tags"]) == (2.0, "[kept]")
+
     def test_transforms_apply(self):
         encoder = PerspectiveTransforms.stringify_lists(separator="|", front="", end="").encoder(_CspOrder)
         assert _rows(encoder, [_CspOrder(account="A", tags=["x", "y"]), _CspOrder(account="B")])[0]["tags"] == "x|y"
@@ -260,6 +284,24 @@ class TestCspStructRows:
         assert summed.schema.names == ["account", "side", "price", "tags", "leg", "legs", "sizes", "n"]
         (row,) = _rows(summed, [_CspOrder(account="A", legs=[_CspLeg(quantity=1.0), _CspLeg(quantity=2.5)])])
         assert (row["legs"], row["n"]) == (3.5, None)
+
+
+class TestUnreadableTypes:
+    def test_annotations_that_cannot_be_resolved(self):
+        @dataclasses.dataclass
+        class Dangling:
+            other: "NotDefinedAnywhere"  # noqa: F821
+
+        with pytest.raises(TypeError, match="The annotations of Dangling cannot be resolved: name 'NotDefinedAnywhere'"):
+            _encoder_for(Dangling, None)
+
+    def test_a_record_type_that_holds_itself(self, caplog):
+        with caplog.at_level("WARNING"):
+            encoder = _encoder_for(_Node, None)
+        # An Arrow type cannot hold itself, so the fields that would make it are left out.
+        assert encoder.schema.names == ["name"]
+        assert "_Node.parent" in caplog.text and "_Node.children" in caplog.text
+        assert _rows(encoder, [_Node("a", children=[_Node("b")])]) == [{"name": "a"}]
 
 
 class TestMsgspecRows:
@@ -291,6 +333,47 @@ class _RowChannels(GatewayChannels):
     models: ts[_Inner] = None
 
 
+def _wait_for(condition, timeout=10.0):
+    deadline = time.monotonic() + timeout
+    while not condition():
+        assert time.monotonic() < deadline, "timed out"
+        time.sleep(0.05)
+
+
+class _TickingChannels(GatewayChannels):
+    data_orders: ts[_DataOrder] = None
+    csp_orders: Annotated[ts[list[_CspOrder]], PerspectiveTransforms.stringify_lists()] = None
+    spec_basket: Annotated[dict[str, ts[_SpecOrder]], PerspectiveTransforms.columns(n_tags=Column(int, lambda order: len(order.tags)))] = None
+
+    def dynamic_keys(self):
+        return {_TickingChannels.spec_basket: ["a", "b"]}
+
+
+class _Ticks(GatewayModule):
+    def connect(self, channels):
+        channels.set_channel(_TickingChannels.data_orders, csp.const(_DataOrder("A", price=1.5)))
+        channels.set_channel(_TickingChannels.csp_orders, csp.const([_CspOrder(account="B", tags=["x"]), _CspOrder(account="C")]))
+        channels.set_channel(_TickingChannels.spec_basket, csp.const(_SpecOrder("D", tags=["y", "z"])), "a")
+        channels.set_channel(_TickingChannels.spec_basket, csp.const(_SpecOrder("E")), "b")
+
+
+class TestTicks:
+    def test_records_of_each_row_type_tick_into_their_tables(self):
+        module = MountPerspectiveTables(default_limit=10, update_interval=timedelta(milliseconds=50))
+        gateway = Gateway(modules=[_Ticks(), module], channels=_TickingChannels())
+        csp.run(gateway.graph, starttime=datetime.now(UTC), endtime=timedelta(milliseconds=500), realtime=True)
+        tables = module._table_insts
+        _wait_for(lambda: all(tables[name].size() for name in ("data_orders", "csp_orders", "spec_basket")))
+        assert [row["account"] for row in tables["data_orders"].view().to_records()] == ["A"]
+        assert [(row["account"], row["tags"]) for row in tables["csp_orders"].view().to_records()] == [("B", "[x]"), ("C", None)]
+        # One row per tag, as `list_flatten` is cartesian by default.
+        assert sorted((row["account"], row["tags"], row["n_tags"]) for row in tables["spec_basket"].view().to_records()) == [
+            ("D", "y", 2),
+            ("D", "z", 2),
+            ("E", None, 0),
+        ]
+
+
 class TestModule:
     def test_the_module_shows_each_row_type(self):
         module = MountPerspectiveTables(
@@ -304,7 +387,9 @@ class TestModule:
         csp.run(Gateway(modules=[module], channels=_RowChannels()).graph, starttime=datetime(2023, 1, 1), endtime=timedelta(1))
 
         assert isinstance(module._encoders["models"], PspArrowEncoder)
-        assert module._table_insts["data_orders"].metadata() == {"description": "An order, as a dataclass."}
+        # The table's lists are text, so it has no `legs.symbol` to describe.
+        described = {"price": {"description": "Limit price."}, "leg.symbol": {"description": "The ticker."}}
+        assert module._table_insts["data_orders"].metadata() == {"description": "An order, as a dataclass.", "columns": described}
         assert module._partial_tables == {"data_orders", "csp_orders"}
         batch = {
             "data_orders": [_DataOrder("A", price=1.5)],

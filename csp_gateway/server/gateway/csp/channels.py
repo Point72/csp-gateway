@@ -1,4 +1,5 @@
 import asyncio
+import sys
 import warnings
 from collections import defaultdict, deque
 from contextlib import contextmanager
@@ -187,9 +188,37 @@ def _reject_annotated_ts_types(name: str, field: str, annotation) -> None:
                 f"{name}.{field} is declared with Annotated inside ts[...], which csp does not accept. "
                 f"Put the markers around the time series instead: Annotated[ts[...], {markers}]"
             )
-    elif not isinstance(annotation, str):
+    else:
         for arg in get_args(annotation)[:1] if get_origin(annotation) is Annotated else get_args(annotation):
             _reject_annotated_ts_types(name, field, arg)
+
+
+def _declared_annotations(namespace: dict) -> dict:
+    """The annotations of a class body, from the namespace its metaclass is given, with those written as text evaluated.
+
+    An annotation that cannot be evaluated yet is left out: pydantic resolves it later, and reports it if it cannot.
+    """
+    annotations = namespace.get("__annotations__")
+    if annotations is None:
+        # From Python 3.14 a class body's annotations are evaluated when asked for, by this function.
+        annotate = namespace.get("__annotate_func__")
+        if annotate is None:
+            return {}
+        import annotationlib
+
+        annotations = annotationlib.call_annotate_function(annotate, annotationlib.Format.FORWARDREF)
+    module = sys.modules.get(namespace.get("__module__"))
+    scope = {**(vars(module) if module is not None else {}), **namespace}
+    out = {}
+    for field, annotation in annotations.items():
+        if isinstance(annotation, str):
+            try:
+                # An annotation of the class being defined, evaluated as typing.get_type_hints would.
+                annotation = eval(annotation, scope)
+            except Exception:  # noqa: BLE001, S112 -- any failure means the annotation is not ready to be read, which is pydantic's to report
+                continue
+        out[field] = annotation
+    return out
 
 
 def _remove_field_attributes(cls, processed_classes: set[type[BaseModel]]) -> None:
@@ -220,7 +249,7 @@ class ChannelsMetaclass(ModelMetaclass):
         for base in bases:
             _remove_field_attributes(base, modified_bases)
 
-        for field, annotation in namespace.get("__annotations__", {}).items():
+        for field, annotation in _declared_annotations(namespace).items():
             _reject_annotated_ts_types(name, field, annotation)
 
         cls = super().__new__(mcs, name, bases, namespace, **kwargs)
@@ -239,8 +268,8 @@ class ChannelsMetaclass(ModelMetaclass):
             if ts_pydantic_field_type is not None:
                 ts_pydantic_field_types[field_name] = ts_pydantic_field_type
 
-            # Collect State(...) annotation markers from Annotated metadata.
-            for meta in getattr(field_type, "metadata", ()):  # pydantic 2 FieldInfo.metadata
+            # Collect State(...) and Stage(...) markers from the channel's Annotated metadata.
+            for meta in cls.markers(field_name, (State, Stage)):
                 if isinstance(meta, State):
                     alias = meta._meta_alias or field_name
                     if alias in declared_states:
@@ -1501,7 +1530,7 @@ class Channels(BaseModel, metaclass=ChannelsMetaclass):
         raise NotImplementedError()
 
     @classmethod
-    def markers(cls, field: str, kind: type) -> list:
+    def markers(cls, field: str, kind: type | tuple[type, ...]) -> list:
         """The markers of type `kind` in a channel's ``Annotated`` metadata, in the order declared."""
         info = cls.model_fields.get(field)
         return [meta for meta in info.metadata if isinstance(meta, kind)] if info is not None else []

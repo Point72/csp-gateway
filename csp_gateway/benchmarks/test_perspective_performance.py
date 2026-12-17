@@ -307,3 +307,57 @@ def test_table_update(benchmark, update):
 def test_encode_and_update(benchmark, update):
     encoder, records, table = update
     benchmark(lambda: table.update(encoder.encode_ipc(records)))
+
+
+class FlatAggregate(GatewayStruct):
+    account: str
+    total: float
+    positions: str
+    tags: str
+
+
+class CspAggregate(csp.Struct):
+    account: str
+    total: float
+    positions: str
+    tags: str
+
+
+#: What an engine transform turns an `Aggregate` into on each tick, by name. "none" is the graph with no transform.
+_ENGINE_TARGETS = {
+    "none": None,
+    "dict": lambda record: {"account": record.account, "total": record.total, "positions": _symbols(record), "tags": _tags(record)},
+    "csp_struct": lambda record: CspAggregate(account=record.account, total=record.total, positions=_symbols(record), tags=_tags(record)),
+    "gateway_struct": lambda record: FlatAggregate(
+        account=record.account, total=record.total, positions=_symbols(record), tags=_tags(record), id=record.id, timestamp=_NOW
+    ),
+}
+_ENGINE_TICKS = 2_000
+
+
+@pytest.mark.parametrize("target", list(_ENGINE_TARGETS))
+def test_engine_transform(benchmark, target):
+    """What a transform node costs the engine thread: a graph of `_ENGINE_TICKS` ticks, with a node that builds each row type."""
+    from datetime import timedelta
+
+    from csp_gateway import EngineTransforms
+
+    records = [_aggregate(i) for i in range(_ENGINE_TICKS)]
+    make = _ENGINE_TARGETS[target]
+
+    @csp.node
+    def build(record: csp.ts[object]) -> csp.ts[object]:
+        if csp.ticked(record):
+            return make(record)
+
+    @csp.node
+    def sink(record: csp.ts[object]):
+        if csp.ticked(record):
+            pass
+
+    @csp.graph
+    def graph():
+        edge = csp.curve(object, [(timedelta(microseconds=i + 1), record) for i, record in enumerate(records)])
+        sink(edge if make is None else EngineTransforms.node(build).apply(edge))
+
+    benchmark(lambda: csp.run(graph, starttime=_NOW, endtime=timedelta(seconds=1)))

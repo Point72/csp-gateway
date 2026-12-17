@@ -342,17 +342,33 @@ def _column_descriptions(cls, excluded_columns: ExcludedColumns | None, declared
 
 
 def _column_description(cls, column: _Column) -> str | None:
-    """A column's description: its `Column`'s where it is declared with one, else its field's."""
-    if column.declared is not None and column.declared.description:
-        return column.declared.description
+    """A column's description: its `Column`'s where it is declared with one, else its field's.
+
+    None for a declared column Perspective flattens into others, as a table has no column of its name to describe.
+    """
+    if column.declared is not None:
+        if _is_flattened(column.declared.type):
+            return None
+        if column.declared.description:
+            return column.declared.description
     field = cls.model_fields.get(column.name)
     return field.description if field is not None else None
+
+
+def _is_flattened(arrow_type: pyarrow.DataType) -> bool:
+    """Whether Perspective shows a column of `arrow_type` as dotted columns of its own, in place of one of its name."""
+    while pyarrow.types.is_list(arrow_type) or pyarrow.types.is_large_list(arrow_type):
+        arrow_type = arrow_type.value_type
+    return pyarrow.types.is_struct(arrow_type)
 
 
 def _class_description(cls) -> dict[str, Any]:
     """Perspective's metadata of a table of `cls` from the class alone: its own docstring, as the table's description."""
     doc = cls.__dict__.get("__doc__")
-    return {"description": inspect.cleandoc(doc)} if doc else {}
+    # Not a builtin's, nor the signature a dataclass with no docstring is given as one.
+    if not doc or cls.__module__ == "builtins" or doc.startswith(f"{cls.__name__}("):
+        return {}
+    return {"description": inspect.cleandoc(doc)}
 
 
 def psp_metadata(cls, excluded_columns: ExcludedColumns | None = None, declared: dict[str, Column] | None = None) -> dict[str, Any]:
@@ -595,6 +611,7 @@ class _AttributeColumns:
     """Builds the Arrow columns of a struct type straight from its instances' attributes."""
 
     def __init__(self, spec: _ArrowSpec, builders: list[_Builder], reads: _AttributeReads):
+        self._cls = spec.cls
         self._names = [column.name for column in spec.columns]
         self._builders = builders
         self._getters = {name: itemgetter(name) for name in self._names}
@@ -621,8 +638,8 @@ class _AttributeColumns:
             if column.name in reads.json
         }
         maybe_unset = getattr(spec.cls, "_maybe_unset_fields", None)
-        # A declared column is computed from the record, so it is never one the record leaves unset.
-        self._maybe_unset = frozenset(maybe_unset()) & set(self._names) - self._declared.keys() if maybe_unset is not None else frozenset()
+        # A declared column in place of a field is left out of a partial batch with it, and otherwise computed whatever the record sets.
+        self._maybe_unset = frozenset(maybe_unset()) & set(self._names) if maybe_unset is not None else frozenset()
         #: The columns `_psp_native` reads, as it takes them, and their Arrow types.
         self._native = tuple(
             native
@@ -667,8 +684,13 @@ class _AttributeColumns:
                 convert, fix = self._json[name]
                 values = [convert(value) for value in json[name]]
             elif name in self._declared:
-                read, fix = self._declared[name], None
+                read = self._declared[name]
                 values = [None if record is None else read(record) for record in records]
+                try:
+                    out.append(build(values))
+                except pyarrow.ArrowException as error:
+                    raise TypeError(f"Column {name!r} of {self._cls.__name__} does not hold its declared type: {error}") from error
+                continue
             else:
                 values, fix = values_of(name), None
                 if name in self._raw_dicts:
@@ -807,7 +829,8 @@ class PspArrowEncoder(PspEncoder):
     update does not carry, and writes a null as a null.
 
     `columns` are those a `PerspectiveTransforms` marker declares, with their types as Arrow types. Each
-    is read off the record by its `Column.value`, whatever path the other columns take.
+    is read off the record by its `Column.value`, whatever path the other columns take. One in place of
+    a field is left out of a partial batch where the first item leaves that field unset.
     """
 
     def __init__(self, cls: type, excluded_columns: ExcludedColumns | None = None, columns: dict[str, Column] | None = None):
@@ -859,7 +882,11 @@ class PspArrowEncoder(PspEncoder):
     def _encode_dumped(self, items: list[Any], partial: bool = False) -> pyarrow.Table:
         """Encode through `model_dump`, for struct types whose attributes could serialize differently."""
         rows = self._dumped_rows(items)
-        unset = set(self.schema.names).difference(rows[0]) if partial and rows else ()
+        unset = set(self.schema.names).difference(rows[0]) if partial and rows else set()
+        implicitly_unset = getattr(items[0], "_implicitly_unset", None) if partial and items and self._columns else None
+        if implicitly_unset is not None:
+            # A declared column is filled in every row, so the field it is in place of says whether the record sets it.
+            unset |= implicitly_unset() & self._columns.keys() & set(self.schema.names)
         if unset and not self._warned_of_dropped:
             self._warn_of_dropped(unset, rows)
         return pyarrow.Table.from_pylist(rows, schema=self._without(unset))
