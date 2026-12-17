@@ -13,7 +13,7 @@ from ..exceptions import LookupConflict
 from ..id_generator import get_counter
 from .enum_serialization import enum_names_annotation
 from .psp import model_metadata
-from .psp_rows import row_fields
+from .psp_rows import is_row_type
 
 IdType = str
 
@@ -35,6 +35,7 @@ __all__ = (
     "ValidatorMode",
     "claim_lookup",
     "global_lookup",
+    "has_type_adapter",
     "incoming",
     "is_gateway_struct_like",
     "json_type",
@@ -844,7 +845,8 @@ class _MsgspecJson:
             if isinstance(value, typ):
                 return value
             try:
-                return msgspec.convert(value, typ)
+                # With text keys read as the key's type, as the keys of a JSON object are all text.
+                return msgspec.convert(value, typ, str_keys=True)
             except msgspec.ValidationError as error:
                 # A ValueError is what pydantic reports as a validation error, and the REST API as a 422.
                 raise ValueError(str(error)) from error
@@ -860,19 +862,26 @@ class _MsgspecJson:
 
 
 def _inline_definitions(schema: dict) -> dict:
-    """A JSON schema with each reference into its own ``$defs`` replaced by the definition, so it stands alone inside another."""
+    """A JSON schema with each reference into its own ``$defs`` replaced by the definition, so it stands alone inside another.
+
+    What is not JSON is made so: a set or tuple, as a default can be, becomes a list, and any other value text.
+    """
     definitions = schema.pop("$defs", {})
 
     def inline(node: Any, within: tuple[str, ...] = ()) -> Any:
-        if isinstance(node, list):
+        if isinstance(node, (list, tuple, set, frozenset)):
             return [inline(item, within) for item in node]
         if not isinstance(node, dict):
-            return node
+            return node if isinstance(node, (str, int, float, bool, type(None))) else str(node)
         name = node.get("$ref", "").removeprefix("#/$defs/")
         if name in definitions:
             # A type that holds itself cannot be written out in full: its inner occurrences are any object.
             return {"type": "object"} if name in within else inline(definitions[name], (*within, name))
-        return {key: inline(value, within) for key, value in node.items()}
+        out = {key: inline(value, within) for key, value in node.items()}
+        if isinstance(out.get("discriminator"), dict):
+            # Its mapping is of references to the definitions, which are no longer there to refer to.
+            out["discriminator"].pop("mapping", None)
+        return out
 
     return inline(schema)
 
@@ -895,6 +904,13 @@ def json_type(typ: Any) -> Any:
     return wrapped
 
 
+def has_type_adapter(cls: Any) -> bool:
+    """Whether `type_adapter_of` gives an adapter for `cls`: a record type whose fields can be read, or a type with a pydantic schema of its own."""
+    return isinstance(cls, type) and (
+        callable(getattr(cls, "type_adapter", None)) or is_row_type(cls) or hasattr(cls, "__get_pydantic_core_schema__")
+    )
+
+
 def type_adapter_of(cls: type) -> TypeAdapter:
     """Return a pydantic ``TypeAdapter`` for the records of a channel's type.
 
@@ -907,7 +923,7 @@ def type_adapter_of(cls: type) -> TypeAdapter:
         return own()
     cached = _TYPE_ADAPTERS.get(cls)
     if cached is None:
-        if row_fields(cls) is None and not hasattr(cls, "__get_pydantic_core_schema__"):
+        if not has_type_adapter(cls):
             # AttributeError, not TypeError: this is the error callers already see
             # and the response path already documents, so the contract is kept.
             raise AttributeError(f"{cls.__name__!r} object has no attribute 'type_adapter'")

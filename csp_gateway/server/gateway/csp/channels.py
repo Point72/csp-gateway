@@ -34,11 +34,11 @@ from csp_gateway.utils import (
     get_dict_basket_key_type,
     get_dict_basket_value_tstype,
     get_dict_basket_value_type,
+    has_type_adapter,
     is_dict_basket,
+    is_gateway_struct_like,
     is_list_basket,
-    json_type,
 )
-from csp_gateway.utils.struct.psp_rows import row_fields
 
 from .futures import (
     ConcurrentFutureAdapter,
@@ -110,36 +110,56 @@ def _recursive_remove_enums(vals_dict):
 
 
 def _get_ts_pydantic_field_type(outer_type):
-    """What a channel is recorded as in a snapshot, as a pydantic field definition, or None for a channel that is not recorded.
-
-    A channel is recorded where its records, or those in its lists, are of a type whose fields can be read:
-    a pydantic model, dataclass, ``csp.Struct`` or ``msgspec.Struct``.
-    """
+    # TODO: we only store Gateway Structs and Lists with Gateway Structs
     if is_dict_basket(outer_type):
         # dict baskets, ensure key is enum and then process value
         # Snapshots record enum basket keys by name, so the model has to read them back by name.
         key_type = enum_by_name(get_args(outer_type)[0])
         ts_type = get_args(outer_type)[1].typ
+        normalized_type = ContainerTypeNormalizer.normalize_type(ts_type)
+        is_list = get_origin(normalized_type) is list
+        if is_list:
+            ts_type = get_args(normalized_type)[0]
+
+        if isinstance(ts_type, type) and is_gateway_struct_like(ts_type):
+            if is_list:
+                return (
+                    dict[key_type, list[ts_type]] | None,
+                    None,
+                )
+            else:
+                return (
+                    dict[key_type, ts_type] | None,
+                    None,
+                )
+
     # if origin_type is dict then its not a ts type
     elif isTsType(outer_type):
-        key_type = None
         ts_type = outer_type.typ
-    else:
-        return None
-    normalized_type = ContainerTypeNormalizer.normalize_type(ts_type)
-    is_list = get_origin(normalized_type) is list
-    if is_list:
-        ts_type = get_args(normalized_type)[0]
-    if row_fields(ts_type) is None:
-        if key_type is None and not (isinstance(ts_type, type) and issubclass(ts_type, State)):
+        normalized_type = ContainerTypeNormalizer.normalize_type(ts_type)
+        is_list = get_origin(normalized_type) is list
+        if is_list:
+            ts_type = get_args(normalized_type)[0]
+        # Other record types are served by the web APIs too; they are only left out of snapshots
+        if not has_type_adapter(ts_type) and not (isinstance(ts_type, type) and issubclass(ts_type, State)):
             warnings.warn(
-                f"GatewayChannels received a type that is not a pydantic model, dataclass, csp.Struct or msgspec.Struct. "
-                f"This channel will not be available via web APIs: {ts_type}",
+                (
+                    "GatewayChannels received a type that is not a pydantic model, dataclass, csp.Struct or msgspec.Struct, "
+                    f"this channel will not be available via web APIs: {ts_type}"
+                ),
                 stacklevel=1,
             )
-        return None
-    value_type = list[json_type(ts_type)] if is_list else json_type(ts_type)
-    return ((value_type if key_type is None else dict[key_type, value_type]) | None, None)
+        if isinstance(ts_type, type) and is_gateway_struct_like(ts_type):
+            if is_list:
+                return (
+                    list[ts_type] | None,
+                    None,
+                )
+            else:
+                return (
+                    ts_type | None,
+                    None,
+                )
 
 
 def _annotated_within(typ) -> tuple | None:

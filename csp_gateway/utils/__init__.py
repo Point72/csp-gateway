@@ -16,6 +16,7 @@ try:
         IdType,
         PerspectiveTransform,
         PerspectiveTransforms,
+        has_type_adapter,
         is_gateway_struct_like,
         json_type,
         type_adapter_for,

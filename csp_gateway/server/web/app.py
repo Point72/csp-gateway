@@ -542,10 +542,10 @@ class GatewayWebApp:
     def _is_dict_basket_field(self, field: str) -> Any:
         field_type = self._get_field_type(field)
         if is_dict_basket(field_type):
-            return (
-                enum_by_name(get_dict_basket_key_type(field_type)),
-                get_dict_basket_value_type(field_type),
-            )
+            value_type = get_dict_basket_value_type(field_type)
+            if get_origin(value_type) is list:
+                value_type = list[json_type(get_args(value_type)[0])]
+            return (enum_by_name(get_dict_basket_key_type(field_type)), json_type(value_type))
         return None
 
     def _get_field_pydantic_type(self, field: str) -> BaseModel:

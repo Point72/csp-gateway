@@ -44,12 +44,23 @@ from .psp import (
 
 __all__ = (
     "PspRowsEncoder",
+    "is_row_type",
     "row_fields",
 )
 
 log = getLogger(__name__)
 
 _SEQUENCES = (list, set, frozenset, tuple)
+
+
+def is_row_type(cls: Any) -> bool:
+    """Whether `row_fields` reads the fields of `cls`, without reading them: annotations that cannot be resolved do not matter here."""
+    if not isinstance(cls, type):
+        return False
+    if issubclass(cls, (BaseModel, CspStruct)) or dataclasses.is_dataclass(cls):
+        return True
+    msgspec = sys.modules.get("msgspec")
+    return msgspec is not None and issubclass(cls, msgspec.Struct)
 
 
 def row_fields(cls: Any) -> dict[str, Any] | None:

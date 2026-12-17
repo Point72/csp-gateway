@@ -47,8 +47,7 @@ from starlette.responses import Response
 from starlette.websockets import WebSocket
 
 from csp_gateway.server import ChannelSelection, GatewayChannels, GatewayModule
-from csp_gateway.utils.struct.base import type_adapter_for
-from csp_gateway.utils.struct.psp_rows import row_fields
+from csp_gateway.utils.struct.base import has_type_adapter, type_adapter_for
 
 from ..web import GatewayWebApp
 from .base import IdentityAwareMiddlewareMixin
@@ -270,7 +269,7 @@ class AuthFilterMiddleware(GatewayModule):
             )
 
         # Serialize the cached value
-        if row_fields(type(cached)) is not None:
+        if has_type_adapter(type(cached)):
             json_bytes = b"[" + type_adapter_for(cached).dump_json(cached) + b"]"
             return Response(
                 content=json_bytes,

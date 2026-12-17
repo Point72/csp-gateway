@@ -22,8 +22,7 @@ from csp_gateway.server.web import (
 )
 from csp_gateway.server.web.authorization import Verb, authorize
 from csp_gateway.utils import LookupConflict, enum_by_name
-from csp_gateway.utils.struct.base import claim_lookup, json_type, validate_incoming
-from csp_gateway.utils.struct.psp_rows import row_fields
+from csp_gateway.utils.struct.base import claim_lookup, has_type_adapter, json_type, validate_incoming
 
 log = getLogger(__name__)
 
@@ -334,7 +333,7 @@ class MountWebSocketRoutes(GatewayModule):
                 log.info(f"unsupported data: {message}")
                 return
 
-            if row_fields(channel_type) is not None:
+            if has_type_adapter(channel_type):
                 # parse out the object and send
                 msg_data = message.get("data")
 

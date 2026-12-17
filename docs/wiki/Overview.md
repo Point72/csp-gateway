@@ -145,8 +145,8 @@ Any `GatewayModule` (and its underlying `csp` nodes or graphs) can access this d
 > [!NOTE]
 >
 > A channel's records can be of any of these types, with nothing else to declare: `GatewayStruct`, a plain Pydantic `BaseModel` (a ccflow model included), a dataclass, a `csp.Struct`, or a `msgspec.Struct` where `msgspec` is installed.
-> The REST API, websockets, Kafka, JSON snapshots, state, and Perspective tables take them all. A type that gives pydantic a schema of its own, with `__get_pydantic_core_schema__`, is served by the REST API and websockets as well.
-> Only `GatewayStruct` records are given an `id` and a `timestamp` and can be looked up by `id`, and staging keys its items by `id`. Perspective tables also take [any type whose columns the channel declares](Modules#changing-a-channels-columns).
+> The REST API, websockets, Kafka, state, and Perspective tables take them all. A type that gives pydantic a schema of its own, with `__get_pydantic_core_schema__` and `__get_pydantic_json_schema__`, is served by the REST API and websockets as well.
+> Only `GatewayStruct` records are given an `id` and a `timestamp`, can be looked up by `id`, and are recorded in JSON snapshots, and staging keys its items by `id`. Perspective tables also take [any type whose columns the channel declares](Modules#changing-a-channels-columns).
 > `GatewayStruct` is a union of [`csp.Struct`](https://github.com/Point72/csp/wiki/csp.Struct-API) and Pydantic `BaseModel`. It provides the performance and `csp` integration benefits of `csp.Struct`, while having the type validation properties of a Pydantic `BaseModel`.
 
 Recall from above:

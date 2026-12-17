@@ -1,5 +1,6 @@
 import logging
 import os
+import sys
 from abc import abstractmethod
 from asyncio import (
     AbstractEventLoop,
@@ -398,8 +399,7 @@ class ResponseWrapper(BaseModel):
         elif is_dataclass(struct_class):
             # Through pydantic, so that the dataclasses it holds are made too
             _create_instance = TypeAdapter(struct_class).validate_python
-        elif hasattr(struct_class, "__struct_fields__"):
-            # A msgspec.Struct type, whose module has imported msgspec
+        elif "msgspec" in sys.modules and issubclass(struct_class, sys.modules["msgspec"].Struct):
             from msgspec import convert
 
             def _create_instance(item):
