@@ -336,3 +336,51 @@ def test_stage_post_with_id_is_400_when_area_per_item(free_port):
         assert "its own area" in response.json()["detail"]
     finally:
         gateway.stop()
+
+
+class WaveChannels(GatewayChannels):
+    waves: ts[list[StageOrder]] = None
+
+
+@csp.node
+def _collect_waves(waves: ts[list[StageOrder]], received: Queue) -> None:
+    if csp.ticked(waves):
+        received.put(waves)
+
+
+class WaveModule(GatewayModule):
+    _received: Queue = PrivateAttr(default_factory=Queue)
+
+    def connect(self, channels: WaveChannels) -> None:
+        channels.set_channel(WaveChannels.waves, csp.null_ts(list[StageOrder]))
+        channels.set_stage(WaveChannels.waves)
+        _collect_waves(channels.get_channel(WaveChannels.waves), self._received)
+
+    def shutdown(self) -> None:
+        pass
+
+
+def test_list_channel_stages_each_record_and_releases_the_staging_as_one_list(free_port):
+    module = WaveModule()
+    gateway = StageGateway(
+        channels_model=WaveChannels,
+        modules=[module, MountRestRoutes(force_mount_all=True)],
+        channels=WaveChannels(),
+        settings=GatewaySettings(PORT=free_port),
+    )
+    gateway.start(rest=True, _in_test=True)
+    try:
+        client = TestClient(gateway.web_app.get_fastapi())
+        response = client.post("/api/v1/stage/waves", json={"symbol": "AAPL"})
+        assert response.status_code == 200
+        ((sid, records),) = response.json().items()
+        response = client.post(f"/api/v1/stage/waves?id={sid}", json={"symbol": "MSFT"})
+        assert [r["symbol"] for r in response.json()[sid]] == ["AAPL", "MSFT"]
+
+        response = client.request("DELETE", f"/api/v1/stage/waves?id={sid}", json={"id": records[0]["id"]})
+        assert [r["symbol"] for r in response.json()[sid]] == ["MSFT"]
+
+        assert client.patch(f"/api/v1/stage/waves?id={sid}").status_code == 200
+        assert [o.symbol for o in module._received.get(timeout=5)] == ["MSFT"]
+    finally:
+        gateway.stop()
