@@ -1,4 +1,5 @@
 import logging
+import sys
 from collections import defaultdict, deque
 from datetime import UTC, datetime, timedelta
 from enum import Enum as PyEnum
@@ -8,9 +9,10 @@ import csp
 import numpy as np
 from ccflow import BaseModel
 from ccflow.serialization import make_ndarray_orjson_valid
-from csp import Enum as CspEnum, ts
+from csp import Enum as CspEnum, Struct as CspStruct, ts
 from csp.impl.types.tstype import isTsType
 from pydantic import BaseModel as PydanticBaseModel, Field, PrivateAttr, TypeAdapter
+from pydantic_core import PydanticSerializationError
 
 from csp_gateway.server.gateway.csp import ChannelsType
 from csp_gateway.server.gateway.csp.channels import _CSP_ENGINE_CYCLE_TIMESTAMP_FIELD
@@ -20,7 +22,6 @@ from csp_gateway.utils import (
     is_list_basket,
 )
 from csp_gateway.utils.struct.base import type_adapter_for
-from csp_gateway.utils.struct.psp_rows import is_row_type
 
 __all__ = (
     "EncodedEngineCycle",
@@ -91,9 +92,18 @@ def _convert_orjson_compatible(obj: Any):
         return obj.total_seconds()
     if isinstance(obj, np.ndarray):
         return make_ndarray_orjson_valid(obj)
-    if is_row_type(type(obj)):
-        # A dataclass, csp.Struct or msgspec.Struct, written as its own adapter writes it, which is how it is read back.
-        return type_adapter_for(obj).dump_python(obj, mode="json")
+    if isinstance(obj, CspStruct):
+        try:
+            # As its own adapter writes it, which is how it is read back.
+            return type_adapter_for(obj).dump_python(obj, mode="json")
+        except PydanticSerializationError:
+            # It holds what pydantic has no JSON form for, such as a numpy array: field by field, less the fields it leaves unset.
+            return {name: _convert_orjson_compatible(getattr(obj, name)) for name in type(obj).metadata() if hasattr(obj, name)}
+    msgspec = sys.modules.get("msgspec")
+    if msgspec is not None and isinstance(obj, msgspec.Struct):
+        # With keys as text, which is all a JSON object's keys can be.
+        return msgspec.to_builtins(obj, str_keys=True)
+    # Anything else is the JSON library's to write, as a dataclass is.
     return obj
 
 

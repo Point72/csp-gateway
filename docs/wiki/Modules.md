@@ -1309,6 +1309,8 @@ Earlier releases changed a table through methods on the struct type, which are r
 | `psp_metadata`                             | The docstring, `Field(description=...)`, and `Column(..., description=...)`                |
 | `MyStruct.psp_schema()`                    | `psp_schema(MyStruct)` and `PspArrowEncoder(MyStruct)` from `csp_gateway.utils.struct.psp` |
 
+`Controls` filled its `data_str` field for Perspective with `psp_prepare`. Its table now shows `data`, as JSON text, and `data_str` only where the REST API has filled it.
+
 An override applied wherever its struct type was held in another. A `columns` transform applies to the channel's own fields: to change a column inside a nested struct, declare the field that holds it.
 
 ## MountRestRoutes

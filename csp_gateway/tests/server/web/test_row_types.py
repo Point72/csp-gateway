@@ -302,12 +302,32 @@ class TestAdapters:
 
 class TestEncoding:
     def test_records_as_json_ready_data(self):
-        assert _convert_orjson_compatible(_DataOrder("a", 1, [_DataLeg("S")])) == {"id": "a", "quantity": 1, "legs": [{"symbol": "S"}]}
         # A field a csp.Struct leaves unset is left out.
         assert _convert_orjson_compatible(_CspOrder(id="a", tags=["x"])) == {"id": "a", "tags": ["x"]}
         when = datetime(2026, 11, 23, 9, 30)
         assert _convert_orjson_compatible(_SpecOrder("a", when=when)) == {"id": "a", "quantity": 0, "legs": [], "when": "2026-11-23T09:30:00"}
         assert _convert_orjson_compatible([_Plain, 1.5, None]) == [_Plain, 1.5, None]
+        # A dataclass is left for the JSON library to write, wherever it is held.
+        order = _DataOrder("a", 1, [_DataLeg("S")])
+        assert _convert_orjson_compatible(order) is order and _convert_orjson_compatible({"held": [order]}) == {"held": [order]}
+
+    def test_a_csp_struct_that_holds_what_pydantic_cannot_write(self):
+        import numpy as np
+
+        class Sized(csp.Struct):
+            id: str
+            sizes: np.ndarray
+            other: object
+
+        written = _convert_orjson_compatible(Sized(id="a", sizes=np.array([1.0, 2.0])))
+        assert meteorjson.loads(meteorjson.dumps(written, option=meteorjson.OPT_SERIALIZE_NUMPY)) == {"id": "a", "sizes": [1.0, 2.0]}
+
+    def test_type_adapter_for_asks_the_record_first(self):
+        class Own:
+            def type_adapter(self):
+                return "mine"
+
+        assert type_adapter_for(Own()) == "mine"
 
     def test_kafka_reads_each_type(self):
         from csp_gateway import ReadWriteKafka
@@ -397,3 +417,9 @@ class TestClientStructs:
         assert type_name == f"{__name__}.{cls.__name__}"
         assert ResponseWrapper(json_data=[item], type_name=type_name).as_struct() == [expected]
         assert ResponseWrapper(json_data=item, type_name=type_name).as_struct() == expected
+
+    def test_text_keys_of_a_msgspec_record(self):
+        from csp_gateway.client.client import ResponseWrapper
+
+        item = {"id": "a", "byLevel": {"1": "top"}}
+        assert ResponseWrapper(json_data=item, type_name=f"{__name__}._SpecSided").as_struct() == _SpecSided("a", by_level={1: "top"})

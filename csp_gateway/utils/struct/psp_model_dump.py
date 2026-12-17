@@ -84,8 +84,8 @@ def _filler(spec: _ArrowSpec, own: Callable[[_ArrowSpec], Callable[[dict, Any], 
 def _declared_filler(spec: _ArrowSpec) -> Callable[[dict, Any], None] | None:
     """Sets the declared columns of a dumped row from the record.
 
-    Not one that reads its field where the row has no such key: `model_dump` left the field out as unset, and
-    so is the column.
+    Not one that reads its field where the record leaves that field unset: `model_dump` left it out of the row,
+    and so is the column.
     """
     from .psp import _column_reader, _reads_its_field
 
@@ -96,8 +96,10 @@ def _declared_filler(spec: _ArrowSpec) -> Callable[[dict, Any], None] | None:
     of_fields = {column.name for column in declared if _reads_its_field(column.declared) and column.name in spec.cls.model_fields}
 
     def fill(row: dict, record: Any) -> None:
+        implicitly_unset = getattr(record, "_implicitly_unset", None) if of_fields else None
+        unset = of_fields & implicitly_unset() if implicitly_unset is not None else ()
         for name, read in readers.items():
-            if name in row or name not in of_fields:
+            if name not in unset:
                 row[name] = read(record)
 
     return fill

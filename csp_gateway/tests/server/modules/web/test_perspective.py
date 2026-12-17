@@ -1333,6 +1333,19 @@ class TestPerspectiveTransforms:
             )
         assert sorted(row["tags"] for row in table.view().to_records()) == ["a/0", "b/0"]
 
+    def test_a_column_reads_a_field_that_model_dump_leaves_out(self):
+        class Hidden(GatewayStruct):
+            secret: str = Field("s", exclude=True)
+            x: int = 0
+
+            @model_serializer(mode="wrap")
+            def _as_is(self, handler):
+                return handler(self)
+
+        encoder = PerspectiveTransforms.columns(secret=str).encoder(Hidden)
+        assert encoder._attributes is None
+        assert encoder.encode([Hidden(secret="shh")], partial=True).column("secret").to_pylist() == ["shh"]
+
     def test_the_model_dump_path_warns_of_a_dropped_field_once(self, caplog):
         class Dumped(_Tagged):
             def _implicitly_unset(self):

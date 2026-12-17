@@ -942,4 +942,7 @@ def type_adapter_for(obj):
     a ``str`` means a caller mishandled a container, and serializing it would
     turn that mistake into quietly wrong output.
     """
+    own = getattr(obj, "type_adapter", None)
+    if callable(own):
+        return own()
     return type_adapter_of(type(obj))

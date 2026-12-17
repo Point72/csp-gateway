@@ -403,7 +403,8 @@ class ResponseWrapper(BaseModel):
             from msgspec import convert
 
             def _create_instance(item):
-                return convert(item, struct_class)
+                # With text keys read as the key's type, as the server reads them
+                return convert(item, struct_class, str_keys=True)
 
         else:
 
