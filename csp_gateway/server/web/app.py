@@ -679,6 +679,9 @@ class GatewayWebApp:
         """Mount REST routes for staging on a channel."""
         api_router = self.get_router("stage", version)
         model = self._get_field_pydantic_type(field)
+        # A staging is itself the list, so a `ts[List[T]]` channel stages each `T` and releases the staging as one list
+        if get_origin(model) is list:
+            model = get_args(model)[0]
         add_stage_routes(api_router=api_router, field=field, model=model)
 
     def add_stage_available_channels(self, fields: set[str] | None = None, version: str | None = None) -> None:

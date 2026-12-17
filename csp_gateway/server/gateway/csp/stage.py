@@ -312,24 +312,14 @@ class _StageManager:
         except TypeError:
             raise ValueError("Staged item id must be hashable") from None
 
-    @classmethod
-    def _records(cls, struct: object | None) -> list:
-        """``struct`` as a list of records, raising ValueError unless each has a non-null, hashable id."""
-        records = struct if isinstance(struct, list) else [] if struct is None else [struct]
-        for record in records:
-            cls._validate_identity(record)
-        return records
-
     def stage_add(
         self,
-        struct: GatewayStruct | list[GatewayStruct] | None = None,
+        struct: GatewayStruct | None = None,
         staging_ids: list[str] | None = None,
         owner: object = None,
         principal: str = "",
     ) -> list[str]:
-        """Add a struct, or a list of them, to staging area(s), reporting what changed.
-
-        A list's first record selects the areas, and the rest join them unless each record gets its own area.
+        """Add a struct to staging area(s), reporting what changed.
 
         Items must have a non-null, hashable id. Invalid items raise ValueError without changing staging.
         ``principal`` is recorded as the struct's submitter.
@@ -337,21 +327,16 @@ class _StageManager:
         Returns the list of staging IDs affected.
         """
         with self._lock:
-            records = self._records(struct)
+            self._validate_identity(struct)
             before = self._snapshot()
-            affected = self._stage_add(records[0] if records else None, staging_ids, owner, principal)
-            for record in records[1:]:
-                if self.area_per_item:
-                    affected += self._stage_add(record, staging_ids, owner, principal)
-                else:
-                    self._stage_add(record, affected, owner, principal)
+            affected = self._stage_add(struct, staging_ids, owner, principal)
             events = self._diff(before)
             self._emit(events, principal)
         return affected
 
     def stage_remove(
         self,
-        struct: GatewayStruct | list[GatewayStruct] | None = None,
+        struct: GatewayStruct | None = None,
         staging_ids: list[str] | None = None,
         owner: object = None,
         principal: str = "",
@@ -359,7 +344,6 @@ class _StageManager:
     ) -> list[str]:
         """Remove struct(s) from staging area(s), reporting what changed.
 
-        A list removes each of its records.
         Items must have a non-null, hashable id. Invalid items raise ValueError without changing staging.
         ``check``, if given, is called with a list of ``(item, submitter)`` pairs for the items removed;
         if it raises, staging is put back as it was and nothing is reported.
@@ -367,15 +351,12 @@ class _StageManager:
         Returns the list of staging IDs affected.
         """
         with self._lock:
-            records = self._records(struct)
+            self._validate_identity(struct)
             before = self._snapshot()
             if check is not None:
                 areas = dict(self._areas)
                 entries = {sid: area.entries() for sid, area in areas.items()}
-            if records:
-                affected = list(dict.fromkeys(sid for record in records for sid in self._stage_remove(record, staging_ids, owner)))
-            else:
-                affected = self._stage_remove(None, staging_ids, owner)
+            affected = self._stage_remove(struct, staging_ids, owner)
             if check is not None:
                 try:
                     check(self._removed(entries))
