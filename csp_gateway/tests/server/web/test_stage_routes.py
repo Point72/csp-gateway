@@ -336,3 +336,87 @@ def test_stage_post_with_id_is_400_when_area_per_item(free_port):
         assert "its own area" in response.json()["detail"]
     finally:
         gateway.stop()
+
+
+class WaveChannels(GatewayChannels):
+    waves: ts[list[StageOrder]] = None
+    singles: ts[list[StageOrder]] = None
+
+
+@csp.node
+def _collect_waves(waves: ts[list[StageOrder]], received: Queue) -> None:
+    if csp.ticked(waves):
+        received.put(waves)
+
+
+class WaveModule(GatewayModule):
+    _received: Queue = PrivateAttr(default_factory=Queue)
+
+    def connect(self, channels: WaveChannels) -> None:
+        channels.set_channel(WaveChannels.waves, csp.null_ts(list[StageOrder]))
+        channels.set_stage(WaveChannels.waves)
+        _collect_waves(channels.get_channel(WaveChannels.waves), self._received)
+        channels.set_channel(WaveChannels.singles, csp.null_ts(list[StageOrder]))
+        channels.set_stage(WaveChannels.singles, area_per_item=True)
+
+    def shutdown(self) -> None:
+        pass
+
+
+@pytest.fixture
+def wave_client(free_port):
+    module = WaveModule()
+    gateway = StageGateway(
+        channels_model=WaveChannels,
+        modules=[module, MountRestRoutes(force_mount_all=True)],
+        channels=WaveChannels(),
+        settings=GatewaySettings(PORT=free_port),
+    )
+    gateway.start(rest=True, _in_test=True)
+    try:
+        yield TestClient(gateway.web_app.get_fastapi()), module._received
+    finally:
+        gateway.stop()
+
+
+def _symbols(records):
+    return [r["symbol"] for r in records]
+
+
+def test_a_wave_is_staged_in_one_area_and_released_as_one_tick(wave_client):
+    client, received = wave_client
+    response = client.post("/api/v1/stage/waves", json=[{"symbol": "AAPL"}, {"symbol": "MSFT"}])
+    assert response.status_code == 200
+    ((sid, records),) = response.json().items()
+    assert _symbols(records) == ["AAPL", "MSFT"]
+
+    # A later wave joins the named area.
+    response = client.post(f"/api/v1/stage/waves?id={sid}", json=[{"symbol": "IBM"}])
+    assert _symbols(response.json()[sid]) == ["AAPL", "MSFT", "IBM"]
+
+    assert client.patch(f"/api/v1/stage/waves?id={sid}").status_code == 200
+    assert [o.symbol for o in received.get(timeout=5)] == ["AAPL", "MSFT", "IBM"]
+    assert client.get("/api/v1/stage/waves").json() == []
+
+
+def test_removing_a_wave_removes_each_of_its_records(wave_client):
+    client, _ = wave_client
+    ((sid, records),) = client.post("/api/v1/stage/waves", json=[{"symbol": "AAPL"}, {"symbol": "MSFT"}, {"symbol": "IBM"}]).json().items()
+
+    response = client.request("DELETE", f"/api/v1/stage/waves?id={sid}", json=[{"id": records[0]["id"]}, {"id": records[2]["id"]}])
+    assert response.status_code == 200
+    assert _symbols(response.json()[sid]) == ["MSFT"]
+
+
+def test_a_wave_with_an_invalid_record_stages_none_of_it(wave_client):
+    client, _ = wave_client
+    response = client.post("/api/v1/stage/waves", json=[{"symbol": "AAPL"}, {"id": None, "symbol": "MSFT"}])
+    assert response.status_code == 400
+    assert client.put("/api/v1/stage/waves").json() == {}
+
+
+def test_a_wave_on_an_area_per_item_channel_stages_each_record_alone(wave_client):
+    client, _ = wave_client
+    response = client.post("/api/v1/stage/singles", json=[{"symbol": "AAPL"}, {"symbol": "MSFT"}])
+    assert response.status_code == 200
+    assert sorted(_symbols(records) for records in response.json().values()) == [["AAPL"], ["MSFT"]]

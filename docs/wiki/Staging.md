@@ -66,6 +66,10 @@ and `[]` (empty list) is meaningful for `staging_ids`.
 Each struct passed to `stage_add` or `stage_remove` must have a non-null, hashable `id`.
 A missing, null, or unhashable `id` raises `ValueError` without changing staging contents or emitting events.
 
+On a `ts[List[T]]` channel, `struct` can also be a list, such as a wave: `stage_add` adds its records to the areas
+the first one goes to, or each to its own area with `area_per_item`, and `stage_remove` removes each of them. Over REST, the
+body of a `POST` or `DELETE` on such a channel is that list.
+
 ### `stage_add(field, struct=None, staging_ids=None)`
 
 | `struct` | `staging_ids`  | Effect                                                                                                         |

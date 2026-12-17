@@ -60,7 +60,7 @@ def add_stage_routes(
         - Body with struct, no id: add to latest staging or create new
         - Body with struct, id=<ids>: add to specified staging(s)
         """
-        require(request, "stage", field, [data])
+        require(request, "stage", field, data if isinstance(data, list) else [data])
         try:
             staging_ids = _parse_staging_ids(id)
             owner = _owner(request, field)
