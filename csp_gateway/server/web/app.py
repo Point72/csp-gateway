@@ -29,6 +29,7 @@ from csp_gateway.utils import (
     get_dict_basket_value_type,
     get_origin,
     is_dict_basket,
+    json_type,
 )
 
 from .routes import (
@@ -541,10 +542,10 @@ class GatewayWebApp:
     def _is_dict_basket_field(self, field: str) -> Any:
         field_type = self._get_field_type(field)
         if is_dict_basket(field_type):
-            return (
-                enum_by_name(get_dict_basket_key_type(field_type)),
-                get_dict_basket_value_type(field_type),
-            )
+            value_type = get_dict_basket_value_type(field_type)
+            if get_origin(value_type) is list:
+                value_type = list[json_type(get_args(value_type)[0])]
+            return (enum_by_name(get_dict_basket_key_type(field_type)), json_type(value_type))
         return None
 
     def _get_field_pydantic_type(self, field: str) -> BaseModel:
@@ -556,8 +557,8 @@ class GatewayWebApp:
         else:
             return None
         if get_origin(typ) is list:
-            return list[get_args(typ)[0]]
-        return typ
+            return list[json_type(get_args(typ)[0])]
+        return json_type(typ)
 
     def add_last_api(self, field: str, version: str | None = None, *, batch_size: int = 500, materialize: bool = True) -> None:
         api_router = self.get_router("last", version)
@@ -601,7 +602,10 @@ class GatewayWebApp:
         else:
             model = self._get_field_pydantic_type(field)
 
-        return add_lookup_routes(api_router=api_router, field=field, model=model, batch_size=batch_size, materialize=materialize)
+        identified = self.gateway.channels_model.identity_of(field) is not None
+        return add_lookup_routes(
+            api_router=api_router, field=field, model=model, batch_size=batch_size, materialize=materialize, identified=identified
+        )
 
     def add_lookup_available_channels(
         self, fields: set[str] | None = None, version: str | None = None, *, batch_size: int = 500, materialize: bool = True

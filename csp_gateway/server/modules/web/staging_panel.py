@@ -8,6 +8,8 @@ from csp_gateway.server import ChannelSelection, GatewayChannels, GatewayModule
 # `.modules` before `.web`, so it is only partially initialized while this module is imported.
 from csp_gateway.server.web import GatewayWebApp
 from csp_gateway.server.web.authorization import authorize_identity
+from csp_gateway.utils.struct.base import type_adapter_for
+from csp_gateway.utils.struct.psp_rows import row_fields
 
 if TYPE_CHECKING:
     from csp_gateway.server.web.spaday_ui import GatewayUI
@@ -27,6 +29,8 @@ class StagingRecord(BaseModel):
     """One staged record."""
 
     id: str
+    #: The body that removes the record from its staging: the record as JSON, which the route reads as one and matches by id.
+    key: dict[str, Any] = {}
     cells: list[StagingCell] = []
 
 
@@ -168,6 +172,8 @@ class MountStagingPanel(GatewayModule):
                 records = channels.stage_lookup(channel, staging_id, owner=owner).get(staging_id, [])
                 shown = records[: self.max_records]
                 columns = self._columns(shown)
+                identity = type(channels).identity_of(channel)
+                id_field = identity.id if identity is not None else "id"
                 areas.append(
                     StagingArea(
                         id=f"{channel}:{staging_id}",
@@ -179,7 +185,8 @@ class MountStagingPanel(GatewayModule):
                         columns=[StagingColumn(id=name) for name in columns],
                         records=[
                             StagingRecord(
-                                id=str(record.id),
+                                id=str(getattr(record, id_field)),
+                                key=self._removal_body(record, id_field),
                                 cells=[StagingCell(id=name, value=self._cell_text(record, name)) for name in columns],
                             )
                             for record in shown
@@ -194,9 +201,25 @@ class MountStagingPanel(GatewayModule):
         if not records:
             return []
         cls = type(records[0])
-        # Pydantic models (`GatewayStruct` included) list their fields in `model_fields`, a raw `csp.Struct` in `metadata()`
-        names = cls.model_fields if issubclass(cls, BaseModel) else cls.metadata()
+        # Of whichever record type it is: a pydantic model, dataclass, csp.Struct or msgspec.Struct
+        names = row_fields(cls) or ()
         return [name for name in names if name not in excluded and any(hasattr(r, name) for r in records)]
+
+    @staticmethod
+    def _removal_body(record: Any, id_field: str) -> dict[str, Any]:
+        """What the stage route takes to remove `record`: the whole record, as the route reads a record of the channel's type.
+
+        A whole number too large for a browser to keep exact goes as text, which the route reads back as the number.
+        """
+        id = getattr(record, id_field)
+        try:
+            body = type_adapter_for(record).dump_python(record, mode="json")
+        except Exception:  # noqa: BLE001 -- a record that cannot be written as JSON is still removed by its id
+            body = None
+        if not isinstance(body, dict):
+            body = {}
+        body[id_field] = str(id) if not isinstance(id, (str, int, float, bool)) or (type(id) is int and abs(id) > 2**53) else id
+        return body
 
     def _cell_text(self, record: Any, name: str) -> str:
         value = getattr(record, name, None)
@@ -267,15 +290,13 @@ class MountStagingPanel(GatewayModule):
     def _record_row(self) -> Any:
         """One staged record: a cell per column and an X that removes just that record."""
         from spaday import element
-        from spaday.actions import CallEndpoint, item, obj, scope
+        from spaday.actions import CallEndpoint, item, scope
         from spaday.components.shell import Each
         from spaday_webawesome import WaButton
 
         # `Staging.remove` matches on id, so the id alone identifies the record to drop.
         remove = (
-            WaButton(appearance="plain", variant="danger")
-            .text("\u00d7")
-            .on("click", CallEndpoint("DELETE", scope("area.url"), obj({"id": scope("record.id")})))
+            WaButton(appearance="plain", variant="danger").text("\u00d7").on("click", CallEndpoint("DELETE", scope("area.url"), scope("record.key")))
         )
         cell = (
             element("td")

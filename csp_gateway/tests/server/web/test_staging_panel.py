@@ -239,7 +239,7 @@ class TestStagingTemplate:
         assert '"method": "PATCH"' in blob
         # A row's delete resolves its own staging's url and its own record id from the enclosing scopes.
         assert '"url": {"expr": "scope", "name": "area", "path": "url"}' in blob
-        assert '"id": {"expr": "scope", "name": "record", "path": "id"}' in blob
+        assert '{"expr": "scope", "name": "record", "path": "key"}' in blob
         # Release and reject target the area currently being repeated.
         assert '"method": "PATCH", "url": {"expr": "item", "path": "url"}' in blob
         assert '"method": "POST", "url": {"expr": "item", "path": "reject_url"}' in blob

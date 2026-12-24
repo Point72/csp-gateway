@@ -25,6 +25,7 @@ from csp_gateway.server import (
 )
 from csp_gateway.server.shared.engine_replay import EngineReplay
 from csp_gateway.server.shared.json_converter import _convert_orjson_compatible
+from csp_gateway.utils.struct.base import type_adapter_of
 
 from .utils import KafkaChannelProcessor
 
@@ -309,9 +310,9 @@ class ReadWriteKafka(GatewayModule):
             context["force_new_timestamp"] = True
         if is_list:
             inner_type = get_args(normalized_type)[0]
-            type_adapter = inner_type.type_adapter()
+            type_adapter = type_adapter_of(inner_type)
             return [type_adapter.validate_python(v, context=context) for v in obj]
-        return ts_typ.type_adapter().validate_python(obj, context=context)
+        return type_adapter_of(ts_typ).validate_python(obj, context=context)
 
     def deserialize(self, encoding: str, ts_typ: object):
         """Receives the encoded string from Kafka and

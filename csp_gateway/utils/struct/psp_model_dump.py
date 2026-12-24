@@ -81,23 +81,69 @@ def _filler(spec: _ArrowSpec, own: Callable[[_ArrowSpec], Callable[[dict, Any], 
     return fill
 
 
-def _raw_filler(spec: _ArrowSpec) -> Callable[[dict, Any], None] | None:
-    """Sets the raw overrides of a dumped row from the record's attributes.
+def _declared_filler(spec: _ArrowSpec) -> Callable[[dict, Any], None] | None:
+    """Sets the declared columns of a dumped row from the record.
 
-    A cell is filled only where the dumped row has a value, so fields `model_dump` leaves out or None
-    stay null, as they are when reading attributes.
+    Not one that reads its field where the record leaves that field unset: `model_dump` left it out of the row,
+    and so is the column.
     """
-    raw = {column.name: column.override.convert for column in spec.columns if column.kind == "override" and column.override.raw}
-    if not raw:
+    from .psp import _column_reader, _holds_timestamp, _reads_its_field, _utc_within
+
+    declared = [column for column in spec.columns if column.kind == "declared"]
+    if not declared:
+        return None
+    readers = {column.name: _column_reader(column.name, column.declared) for column in declared}
+    for column in declared:
+        if _holds_timestamp(column.declared.type):
+            # These rows are made a table of as they are, where the attribute path builds the column: see `_utc`.
+            readers[column.name] = lambda record, read=readers[column.name]: _utc_within(read(record))
+    of_fields = {column.name for column in declared if _reads_its_field(column.declared) and column.name in spec.cls.model_fields}
+
+    def fill(row: dict, record: Any) -> None:
+        implicitly_unset = getattr(record, "_implicitly_unset", None) if of_fields else None
+        unset = of_fields & implicitly_unset() if implicitly_unset is not None else ()
+        for name, read in readers.items():
+            if name not in unset:
+                row[name] = read(record)
+
+    return fill
+
+
+def _rows_filler(spec: _ArrowSpec) -> Callable[[dict, Any], None] | None:
+    """Sets the columns of a dumped row that hold records that are not pydantic models, from the record.
+
+    `model_dump` gives each of those in a form of its own, where it gives one at all. They are read by the
+    reader of their own type, as they are wherever else they are held, and only where the row has the field.
+    """
+    from .psp import _list_builder
+
+    builds = {
+        column.name: _list_builder(column.rows[1], field.type, False) if column.is_list else column.rows[1]
+        for column, field in zip(spec.columns, spec.fields)
+        if column.kind == "rows"
+    }
+    if not builds:
         return None
 
     def fill(row: dict, record: Any) -> None:
-        for name, convert in raw.items():
-            if row.get(name) is not None:
+        for name, build in builds.items():
+            if name in row:
                 value = getattr(record, name)
-                row[name] = value if value is None or convert is None else convert(value)
+                # An empty list is the common case of a list of records, and needs no array built to say so.
+                row[name] = value if value is None or value == [] else build([value]).to_pylist()[0]
 
     return fill
+
+
+def _rows_columns(spec: _ArrowSpec) -> dict[str, Callable[[list], pyarrow.Array]]:
+    """What builds each column of `spec` that holds records that are not pydantic models, by name."""
+    from .psp import _list_builder
+
+    return {
+        column.name: _list_builder(column.rows[1], field.type, False) if column.is_list else column.rows[1]
+        for column, field in zip(spec.columns, spec.fields)
+        if column.kind == "rows"
+    }
 
 
 def _from_json(arrow_type: pyarrow.DataType) -> Callable[[Any], Any]:
@@ -186,14 +232,14 @@ def _json_serialized(cls, columns: list[_Column]) -> frozenset[str]:
 
     Not a serializer that writes as text what the column has already: GatewayStruct's of the
     timestamp, and any of an enum that gives its members their names, as csp's, ccflow's and the
-    gateway's do. Nor an overridden column, which its struct type says how to show.
+    gateway's do. Nor a declared column, which its transform says how to show.
     """
     from .base import GatewayStruct
     from .enum_serialization import _enum_name, _serialize_array
 
     try:
         model, fields, definitions = _model_schema(cls) or ({}, {}, {})
-        names = [column.name for column in columns if column.kind != "override" and column.name in fields]
+        names = [column.name for column in columns if column.kind not in ("declared", "rows") and column.name in fields]
         if _json_only(model.get("serialization") or {}):
             return frozenset(names)
         own = (GatewayStruct._serialize_timestamp, CspEnum._serialize, _enum_name, _serialize_array)
@@ -323,9 +369,15 @@ def _check_attribute_reads(spec: _ArrowSpec) -> _AttributeReads | None:
         return None
     dumped, json, raw_dicts = set(), set(), set()
     for column in spec.columns:
+        if column.kind == "declared":
+            # A declared column is read off the record, whatever the field of its name serializes as.
+            continue
         field = fields.get(column.name)
         if field is None or field.get("serialization_exclude") or "serialization_exclude_if" in field:
             return None
+        if column.kind == "rows":
+            # A record that is not a pydantic model is read by the reader of its own type, whatever serializer the field has.
+            continue
         if column.name in spec.json:
             if column.kind not in _SERIALIZED_KINDS:
                 return None
@@ -333,9 +385,6 @@ def _check_attribute_reads(spec: _ArrowSpec) -> _AttributeReads | None:
         elif column.kind == "dict":
             if not _runs_python_serializer(field["schema"], definitions) and _RAW_DICT_SCHEMAS.issuperset(_schema_types(field["schema"])):
                 raw_dicts.add(column.name)
-        elif column.kind == "override":
-            # An override is read as it asks to be.
-            continue
         elif _changes_attribute(column, field["schema"], definitions):
             # Enums, text unions and structs are converted from the attribute, so none can be read through `model_dump` by itself.
             if column.kind not in _SERIALIZED_KINDS:
@@ -445,7 +494,10 @@ class _DumpedRows:
     def __init__(self, spec: _ArrowSpec, fix: Callable[[dict | None], dict | None] | None):
         self._fix = fix
         self._fill_json = _filler(spec, _json_filler)
-        self._fill_raw = _filler(spec, _raw_filler)
+        #: The model's own record columns are built for the batch at once. Those of the models it holds are filled row by row.
+        self._rows = _rows_columns(spec)
+        self._fill_rows = _filler(spec, lambda held: None if held is spec else _rows_filler(held))
+        self._fill_declared = _declared_filler(spec)
 
     def __call__(self, items: list[Any]) -> list[dict]:
         rows = [item.model_dump(by_alias=False, warnings=False) for item in items]
@@ -455,7 +507,15 @@ class _DumpedRows:
         if self._fix is not None:
             for row in rows:
                 self._fix(row)
-        if self._fill_raw is not None:
+        for name, build in self._rows.items():
+            built = build([getattr(item, name) for item in items]).to_pylist()
+            for row, value in zip(rows, built):
+                if name in row:
+                    row[name] = value
+        if self._fill_rows is not None:
             for row, item in zip(rows, items):
-                self._fill_raw(row, item)
+                self._fill_rows(row, item)
+        if self._fill_declared is not None:
+            for row, item in zip(rows, items):
+                self._fill_declared(row, item)
         return rows

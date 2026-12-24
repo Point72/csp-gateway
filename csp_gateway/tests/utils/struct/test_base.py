@@ -13,7 +13,6 @@ from csp_gateway.utils.struct import (
     GatewayPydanticMixin,
     GatewayStruct,
     IdType,
-    PerspectiveUtilityMixin,
 )
 
 
@@ -467,7 +466,6 @@ def test_mixins_on_existing_pydantic_model():
     class EnhancedStruct(
         GatewayLookupMixin,
         GatewayPydanticMixin,
-        PerspectiveUtilityMixin,
         PlainModel,
     ):
         id: IdType = None

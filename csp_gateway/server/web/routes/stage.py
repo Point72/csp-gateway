@@ -8,7 +8,7 @@ See docs/wiki/Staging.md for the full API specification.
 
 import json
 import logging
-from typing import Annotated
+from typing import Annotated, get_args, get_origin
 
 from fastapi import APIRouter, Body, HTTPException, Query, Request
 from fastapi.responses import Response
@@ -44,13 +44,23 @@ def add_stage_routes(
     model: BaseModel | list[BaseModel] = None,
 ) -> None:
     """Mount REST routes for staging on a single channel ``field``."""
+    # A channel of lists stages its records one by one, so its body is one record or a list of them.
+    body = (get_args(model)[0] | model | None) if get_origin(model) is list else (model | None)
+
+    def _each(data) -> list:
+        """The records of a body: itself, or those of a list. No body is one absent record, and an empty list is refused."""
+        if isinstance(data, list):
+            if not data:
+                raise HTTPException(status_code=400, detail="An empty list names no struct: send a struct, a list of them, or no body")
+            return data
+        return [data]
 
     # POST /stage/<channel> — stage_add
     def stage_add(
         request: Request,
         id: str | None = Query(None, description="Comma-separated staging IDs to add to"),
         # In `Annotated` rather than as the default, which would drop `incoming`'s validator
-        data: Annotated[incoming(model | None), Body()] = None,
+        data: Annotated[incoming(body), Body()] = None,
     ):
         """Add a struct to staging area(s).
 
@@ -60,15 +70,22 @@ def add_stage_routes(
         - Body with struct, no id: add to latest staging or create new
         - Body with struct, id=<ids>: add to specified staging(s)
         """
-        require(request, "stage", field, [data])
+        require(request, "stage", field, _each(data))
         try:
             staging_ids = _parse_staging_ids(id)
             owner = _owner(request, field)
             # Registered for lookup only if staged; an id in use is a 409
+            if isinstance(data, list):
+                # Each is checked before any is staged, so that a list is staged whole or not at all
+                for struct in data:
+                    request.app.gateway.channels.stage_check(field, struct)
             with claim_lookup(data):
-                affected = request.app.gateway.channels.stage_add(
-                    field, struct=data, staging_ids=staging_ids, owner=owner, principal=_principal_id(request)
-                )
+                affected = []
+                for struct in _each(data):
+                    staged = request.app.gateway.channels.stage_add(
+                        field, struct=struct, staging_ids=staging_ids, owner=owner, principal=_principal_id(request)
+                    )
+                    affected.extend(staging_id for staging_id in staged if staging_id not in affected)
             # Return the affected stagings with their contents
             result = request.app.gateway.channels.stage_lookup(field, owner=owner)
             filtered = {sid: result.get(sid, []) for sid in affected}
@@ -97,7 +114,7 @@ def add_stage_routes(
         request: Request,
         id: str | None = Query(None, description="Comma-separated staging IDs to remove from"),
         # Names a staged record by its id, so it is never registered for lookup
-        data: Annotated[incoming(model | None), Body()] = None,
+        data: Annotated[incoming(body), Body()] = None,
     ):
         """Remove struct(s) from staging area(s).
 
@@ -111,14 +128,17 @@ def add_stage_routes(
         try:
             staging_ids = _parse_staging_ids(id)
             owner = _owner(request, field)
-            affected = request.app.gateway.channels.stage_remove(
-                field,
-                struct=data,
-                staging_ids=staging_ids,
-                owner=owner,
-                principal=_principal_id(request),
-                check=_removal_check(request, field),
-            )
+            affected = []
+            for struct in _each(data):
+                removed = request.app.gateway.channels.stage_remove(
+                    field,
+                    struct=struct,
+                    staging_ids=staging_ids,
+                    owner=owner,
+                    principal=_principal_id(request),
+                    check=_removal_check(request, field),
+                )
+                affected.extend(staging_id for staging_id in removed if staging_id not in affected)
             # Return affected staging IDs mapped to their remaining contents
             result = request.app.gateway.channels.stage_lookup(field, owner=owner)
             filtered = {sid: result.get(sid, []) for sid in affected}

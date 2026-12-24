@@ -1,4 +1,5 @@
 import inspect
+import sys
 import threading
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -11,7 +12,8 @@ from pydantic_core import SchemaSerializer, core_schema
 from ..exceptions import LookupConflict
 from ..id_generator import get_counter
 from .enum_serialization import enum_names_annotation
-from .psp import PerspectiveUtilityMixin, model_metadata
+from .psp import model_metadata
+from .psp_rows import is_row_type
 
 IdType = str
 
@@ -32,10 +34,15 @@ __all__ = (
     "ValidatorFn",
     "ValidatorMode",
     "claim_lookup",
+    "forget_type_adapter",
     "global_lookup",
+    "has_type_adapter",
     "incoming",
     "is_gateway_struct_like",
+    "json_type",
+    "register_lookup",
     "type_adapter_for",
+    "type_adapter_of",
     "validate_incoming",
 )
 
@@ -145,6 +152,22 @@ def global_lookup(id: IdType, cls: type[T] | None = None) -> T | None:
     if cls is not None:
         return _class_registry.get((cls, id))
     return _global_registry.get(id)
+
+
+def register_lookup(record: Any, id: Any) -> None:
+    """Register a record for lookup by `id`, as text.
+
+    For a record whose channel says what its id is, where a `GatewayStruct` registers itself when it is
+    made. Such an id is a key the records of the channel share, not one made for each record, so the
+    latest record of a type with an id is the one found by it. It is found by id alone only where no
+    record of another type has that id already: it does not take over an id that is not its own type's.
+    """
+    key = str(id)
+    with _CLAIM_LOCK:
+        _class_registry[(type(record), key)] = record
+        held = _global_registry.get(key)
+        if held is None or type(held) is type(record):
+            _global_registry[key] = record
 
 
 class GatewayLookupMixin:
@@ -456,7 +479,7 @@ class GatewayPydanticMixin:
         )
 
 
-GatewayStructMixins = (GatewayLookupMixin, GatewayPydanticMixin, PerspectiveUtilityMixin)
+GatewayStructMixins = (GatewayLookupMixin, GatewayPydanticMixin)
 
 
 def _to_naive_utc(value: datetime) -> datetime:
@@ -476,7 +499,7 @@ class GatewayStruct(
     """Convenience class composing the gateway mixins with a pydantic `BaseModel`.
 
     Provides id/timestamp fields, lookup/registry utilities, and pydantic
-    integration, plus Perspective utilities.
+    integration.
 
     Deliberately a plain pydantic model rather than ccflow's `BaseModel`: a struct is data on the
     wire, so it wants neither the registry integration nor the ``type_`` discriminator that ccflow
@@ -812,8 +835,7 @@ def is_gateway_struct_like(cls) -> bool:
     """Strict check: requires all gateway mixins and a pydantic `BaseModel`.
 
     Returns True only if `cls` is a `BaseModel` subclass AND also
-    subclasses `GatewayLookupMixin`, `GatewayPydanticMixin`, and
-    `PerspectiveUtilityMixin`.
+    subclasses `GatewayLookupMixin` and `GatewayPydanticMixin`.
     """
     if not isinstance(cls, type):
         return False
@@ -821,43 +843,129 @@ def is_gateway_struct_like(cls) -> bool:
     if issubclass(cls, GatewayStruct):
         return True
     try:
-        return (
-            issubclass(cls, BaseModel)
-            and issubclass(cls, GatewayLookupMixin)
-            and issubclass(cls, GatewayPydanticMixin)
-            and issubclass(cls, PerspectiveUtilityMixin)
-        )
+        return issubclass(cls, BaseModel) and issubclass(cls, GatewayLookupMixin) and issubclass(cls, GatewayPydanticMixin)
     except TypeError:
         return False
+
+
+class _MsgspecJson:
+    """What makes pydantic validate and serialize a ``msgspec.Struct`` type, which it has no schema for, through msgspec."""
+
+    def __init__(self, typ: type) -> None:
+        self._typ = typ
+
+    def __get_pydantic_core_schema__(self, source: Any, handler: Any) -> dict:
+        import msgspec
+
+        typ = self._typ
+
+        def validate(value: Any) -> Any:
+            if isinstance(value, typ):
+                return value
+            try:
+                # With text keys read as the key's type, as the keys of a JSON object are all text.
+                return msgspec.convert(value, typ, str_keys=True)
+            except msgspec.ValidationError as error:
+                # A ValueError is what pydantic reports as a validation error, and the REST API as a 422.
+                raise ValueError(str(error)) from error
+
+        return core_schema.no_info_plain_validator_function(
+            validate, serialization=core_schema.plain_serializer_function_ser_schema(msgspec.to_builtins)
+        )
+
+    def __get_pydantic_json_schema__(self, schema: dict, handler: Any) -> dict:
+        import msgspec
+
+        return _inline_definitions(msgspec.json.schema(self._typ))
+
+
+def _inline_definitions(schema: dict) -> dict:
+    """A JSON schema with each reference into its own ``$defs`` replaced by the definition, so it stands alone inside another.
+
+    What is not JSON is made so: a set or tuple, as a default can be, becomes a list, and any other value text.
+    """
+    definitions = schema.pop("$defs", {})
+
+    def inline(node: Any, within: tuple[str, ...] = ()) -> Any:
+        if isinstance(node, (list, tuple, set, frozenset)):
+            return [inline(item, within) for item in node]
+        if not isinstance(node, dict):
+            return node if isinstance(node, (str, int, float, bool, type(None))) else str(node)
+        name = node.get("$ref", "").removeprefix("#/$defs/")
+        if name in definitions:
+            # A type that holds itself cannot be written out in full: its inner occurrences are any object.
+            return {"type": "object"} if name in within else inline(definitions[name], (*within, name))
+        out = {key: inline(value, within) for key, value in node.items()}
+        if isinstance(out.get("discriminator"), dict):
+            # Its mapping is of references to the definitions, which are no longer there to refer to.
+            out["discriminator"].pop("mapping", None)
+        return out
+
+    return inline(schema)
+
+
+_JSON_TYPES: dict = {}
+
+
+def json_type(typ: Any) -> Any:
+    """`typ` as pydantic takes it, for validation and for JSON.
+
+    Itself for a type pydantic has a schema for, as it does for its own models, dataclasses and
+    ``csp.Struct``. A ``msgspec.Struct`` type is given what makes pydantic read and write it through msgspec.
+    """
+    msgspec = sys.modules.get("msgspec")
+    if msgspec is None or not isinstance(typ, type) or not issubclass(typ, msgspec.Struct):
+        return typ
+    wrapped = _JSON_TYPES.get(typ)
+    if wrapped is None:
+        wrapped = _JSON_TYPES[typ] = Annotated[typ, _MsgspecJson(typ)]
+    return wrapped
+
+
+def has_type_adapter(cls: Any) -> bool:
+    """Whether `type_adapter_of` gives an adapter for `cls`: a record type whose fields can be read, or a type with a pydantic schema of its own."""
+    return isinstance(cls, type) and (
+        callable(getattr(cls, "type_adapter", None)) or is_row_type(cls) or hasattr(cls, "__get_pydantic_core_schema__")
+    )
+
+
+def type_adapter_of(cls: type) -> TypeAdapter:
+    """Return a pydantic ``TypeAdapter`` for the records of a channel's type.
+
+    A type's own ``type_adapter``, as ``GatewayStruct`` and ``csp.Struct`` have, or else one built from
+    the type: see `json_type`. Raises ``AttributeError`` for a type that is neither a record type
+    whose fields can be read nor one with a pydantic schema of its own: see `type_adapter_for`.
+    """
+    own = getattr(cls, "type_adapter", None)
+    if callable(own):
+        return own()
+    cached = _TYPE_ADAPTERS.get(cls)
+    if cached is None:
+        if not has_type_adapter(cls):
+            # AttributeError, not TypeError: this is the error callers already see
+            # and the response path already documents, so the contract is kept.
+            raise AttributeError(f"{cls.__name__!r} object has no attribute 'type_adapter'")
+        cached = _TYPE_ADAPTERS[cls] = TypeAdapter(json_type(cls))
+    return cached
+
+
+def forget_type_adapter(cls: type) -> None:
+    """Have the adapter of a type built again when it is next asked for, as one built before the types it refers to were defined has to be."""
+    _TYPE_ADAPTERS.pop(cls, None)
 
 
 def type_adapter_for(obj):
     """Return a pydantic ``TypeAdapter`` able to serialize ``obj``.
 
-    ``GatewayStruct`` carries its own cached ``type_adapter``, but a channel is
-    free to carry a plain pydantic model, and those do not. Falling back to an
-    adapter built from the model's own type lets such a channel be served over
-    REST instead of failing inside the response path.
+    ``GatewayStruct`` and ``csp.Struct`` carry their own cached ``type_adapter``. A channel is free to
+    carry a plain pydantic model, a dataclass, a ``msgspec.Struct``, or any type that gives pydantic a
+    schema for itself, and those do not, so an adapter is built from the record's type.
 
-    The fallback is deliberately limited to pydantic models. Anything else
-    still raises ``AttributeError``, because reaching this function with, say,
+    Anything else still raises ``AttributeError``, because reaching this function with, say,
     a ``str`` means a caller mishandled a container, and serializing it would
     turn that mistake into quietly wrong output.
     """
     own = getattr(obj, "type_adapter", None)
     if callable(own):
         return own()
-
-    from pydantic import BaseModel, TypeAdapter
-
-    if not isinstance(obj, BaseModel):
-        # AttributeError, not TypeError: this is the error callers already see
-        # and the response path already documents, so the contract is kept.
-        raise AttributeError(f"{type(obj).__name__!r} object has no attribute 'type_adapter'")  # noqa: TRY004
-
-    cls = type(obj)
-    cached = _TYPE_ADAPTERS.get(cls)
-    if cached is None:
-        cached = TypeAdapter(cls)
-        _TYPE_ADAPTERS[cls] = cached
-    return cached
+    return type_adapter_of(type(obj))

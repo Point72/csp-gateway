@@ -1,5 +1,6 @@
 import logging
 import os
+import sys
 from abc import abstractmethod
 from asyncio import (
     AbstractEventLoop,
@@ -15,6 +16,7 @@ from asyncio import (
 from collections.abc import Callable
 from contextlib import aclosing
 from copy import deepcopy
+from dataclasses import is_dataclass
 from enum import Enum
 from functools import lru_cache
 from importlib import import_module
@@ -26,7 +28,7 @@ from httpx2 import AsyncClient as httpx2_AsyncClient, Response, get as GET, patc
 from jsonref import replace_refs
 from nest_asyncio import apply as applyAsyncioNesting
 from packaging import version
-from pydantic import AliasChoices, Field, PrivateAttr, field_validator, model_validator
+from pydantic import AliasChoices, Field, PrivateAttr, TypeAdapter, field_validator, model_validator
 
 try:
     from ccflow import BaseModel
@@ -388,15 +390,27 @@ class ResponseWrapper(BaseModel):
         if not self.json_data:
             return []
 
-        def _create_instance(item):
-            # Try type_adapter first (for GatewayStruct types with pydantic integration)
-            if hasattr(struct_class, "type_adapter"):
-                return struct_class.type_adapter().validate_python(item)
-            # Try model_validate for standard pydantic models
-            if hasattr(struct_class, "model_validate"):
-                return struct_class.model_validate(item)
-            # Fall back to direct instantiation
-            return struct_class(**item)
+        if hasattr(struct_class, "type_adapter"):
+            # GatewayStruct and csp.Struct types, which have their own
+            _create_instance = struct_class.type_adapter().validate_python
+        elif hasattr(struct_class, "model_validate"):
+            # Standard pydantic models
+            _create_instance = struct_class.model_validate
+        elif is_dataclass(struct_class):
+            # Through pydantic, so that the dataclasses it holds are made too
+            _create_instance = TypeAdapter(struct_class).validate_python
+        elif "msgspec" in sys.modules and issubclass(struct_class, sys.modules["msgspec"].Struct):
+            from msgspec import convert
+
+            def _create_instance(item):
+                # With text keys read as the key's type, as the server reads them
+                return convert(item, struct_class, str_keys=True)
+
+        else:
+
+            def _create_instance(item):
+                # Fall back to direct instantiation
+                return struct_class(**item)
 
         if isinstance(self.json_data, list):
             return [_create_instance(item) for item in self.json_data]

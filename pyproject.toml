@@ -52,6 +52,7 @@ develop = [
     "mdformat",
     "mdformat-myst",
     "mdformat-tables>=1",
+    "msgspec",
     "playwright",
     "pytest",
     "pytest-aiohttp",

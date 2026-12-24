@@ -336,3 +336,46 @@ def test_stage_post_with_id_is_400_when_area_per_item(free_port):
         assert "its own area" in response.json()["detail"]
     finally:
         gateway.stop()
+
+
+class _ListChannels(GatewayChannels):
+    orders: ts[list[StageOrder]] = None
+
+
+class _ListModule(GatewayModule):
+    def connect(self, channels) -> None:
+        channels.set_channel(_ListChannels.orders, csp.null_ts(list[StageOrder]))
+        channels.set_stage(_ListChannels.orders)
+
+    def shutdown(self) -> None:
+        pass
+
+
+def test_a_channel_of_lists_stages_one_record_or_several(free_port):
+    gateway = Gateway(
+        modules=[_ListModule(), MountRestRoutes(force_mount_all=True)], channels=_ListChannels(), settings=GatewaySettings(PORT=free_port)
+    )
+    gateway.start(rest=True, _in_test=True)
+    try:
+        client = TestClient(gateway.web_app.get_fastapi())
+        one = client.post("/api/v1/stage/orders", json={"id": "list-a", "symbol": "AAPL"})
+        assert one.status_code == 200, one.text
+        staging_id = next(iter(one.json()))
+        several = client.post("/api/v1/stage/orders", json=[{"id": "list-b", "symbol": "MSFT"}, {"id": "list-c", "symbol": "IBM"}])
+        assert several.status_code == 200, several.text
+        assert [item["id"] for item in several.json()[staging_id]] == ["list-a", "list-b", "list-c"]
+        removed = client.request("DELETE", "/api/v1/stage/orders", json=[{"id": "list-a"}, {"id": "list-c"}])
+        assert removed.status_code == 200, removed.text
+        assert [item["id"] for item in removed.json()[staging_id]] == ["list-b"]
+        # A list is staged whole or not at all, and an empty one names nothing.
+        refused = client.post("/api/v1/stage/orders", json=[{"id": "list-d", "symbol": "A"}, {"id": None, "symbol": "B"}])
+        assert refused.status_code == 400 and "non-null id" in refused.text
+        assert [item["id"] for item in client.put("/api/v1/stage/orders").json()[staging_id]] == ["list-b"]
+        for method in ("POST", "DELETE"):
+            empty = client.request(method, "/api/v1/stage/orders", json=[])
+            assert empty.status_code == 400 and "empty list" in empty.text
+        assert list(client.put("/api/v1/stage/orders").json()) == [staging_id]
+        released = client.patch("/api/v1/stage/orders")
+        assert [item["id"] for item in released.json()[staging_id]] == ["list-b"]
+    finally:
+        gateway.stop()

@@ -7,7 +7,7 @@ from uuid import uuid4
 import csp
 from csp import ts
 from csp.impl.genericpushadapter import GenericPushAdapter
-from pydantic import BaseModel, Field, PrivateAttr, TypeAdapter
+from pydantic import Field, PrivateAttr, TypeAdapter
 from starlette.websockets import WebSocket, WebSocketDisconnect
 from uvicorn.protocols.utils import ClientDisconnected
 
@@ -22,7 +22,7 @@ from csp_gateway.server.web import (
 )
 from csp_gateway.server.web.authorization import Verb, authorize
 from csp_gateway.utils import LookupConflict, enum_by_name
-from csp_gateway.utils.struct.base import claim_lookup, validate_incoming
+from csp_gateway.utils.struct.base import claim_lookup, has_type_adapter, json_type, validate_incoming
 
 log = getLogger(__name__)
 
@@ -333,7 +333,7 @@ class MountWebSocketRoutes(GatewayModule):
                 log.info(f"unsupported data: {message}")
                 return
 
-            if issubclass(channel_type, BaseModel):
+            if has_type_adapter(channel_type):
                 # parse out the object and send
                 msg_data = message.get("data")
 
@@ -347,7 +347,7 @@ class MountWebSocketRoutes(GatewayModule):
                 # do conversion in its own little try/except to avoid ambiguity
                 try:
                     # Not registered for lookup until sent
-                    datum = [validate_incoming(channel_type, obj) for obj in msg_data]
+                    datum = [validate_incoming(json_type(channel_type), obj) for obj in msg_data]
                 except Exception:
                     log.exception("Error during websocket data conversion")
                     return

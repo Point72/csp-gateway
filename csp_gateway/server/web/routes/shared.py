@@ -1,9 +1,13 @@
-from typing import Any, get_args, get_origin
+from typing import Annotated, Any, get_args, get_origin
 
+from csp import Struct as CspStruct
 from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, TypeAdapter
 
-from csp_gateway.utils.struct.base import type_adapter_for
+from csp_gateway.utils.struct.base import json_type, type_adapter_for
+
+#: The adapter that writes a list of records of each type, by the type.
+_LIST_ADAPTERS: dict = {}
 
 __all__ = (
     "get_fully_qualified_type_name",
@@ -64,6 +68,10 @@ def get_fully_qualified_type_name(model: BaseModel | list[BaseModel] | None) -> 
         args = get_args(model)
         if args:
             model = args[0]
+
+    # A type given with what makes pydantic read it, as `json_type` gives a msgspec.Struct type
+    if get_origin(model) is Annotated:
+        model = get_args(model)[0]
 
     # Get the module and class name
     if hasattr(model, "__module__") and hasattr(model, "__name__"):
@@ -131,8 +139,16 @@ def _dump_records(res: list) -> bytes:
     type_adapter_for(res[0])
     if all(type(r) is cls for r in res):
         dump_json_list = getattr(cls, "_dump_json_list", None)
-        if dump_json_list is not None and (json_res_bytes := dump_json_list(res)) is not None:
-            return json_res_bytes
+        if dump_json_list is not None:
+            if (json_res_bytes := dump_json_list(res)) is not None:
+                return json_res_bytes
+        elif not callable(getattr(cls, "type_adapter", None)) or issubclass(cls, CspStruct):
+            # Records of one type that is no GatewayStruct are written by one adapter, in one call. Not those of a
+            # type that gives its own adapter, other than a csp.Struct, as each is then written by that.
+            adapter = _LIST_ADAPTERS.get(cls)
+            if adapter is None:
+                adapter = _LIST_ADAPTERS[cls] = TypeAdapter(list[json_type(cls)])
+            return adapter.dump_json(res)
     return b"[" + b",".join(type_adapter_for(r).dump_json(r) for r in res) + b"]"
 
 

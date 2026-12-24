@@ -1,4 +1,7 @@
-//! Reads the plain columns of a batch of pydantic models into Arrow buffers, in one pass over the records.
+//! Reads the plain columns of a batch of records into Arrow buffers, in one pass over the records.
+//!
+//! A pydantic model's fields are read from its `__dict__`. Those of any other record, a dataclass,
+//! `csp.Struct` or `msgspec.Struct`, are read as attributes, as Python reads them.
 //!
 //! `csp_gateway/utils/struct/psp.py` builds the same columns with pyarrow where this module is not
 //! built, and whenever `extract` returns None, which it does for any value that is not exactly its
@@ -9,7 +12,7 @@ use std::ptr;
 
 use csp_gateway::time::{days_from_civil, micros_from_civil};
 use csp_gateway::{Column, Kind};
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyAttributeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyFrozenSet, PyList, PySet, PyString, PyTuple};
 use pyo3::{ffi, intern};
@@ -21,6 +24,9 @@ const STRING: u8 = 3;
 const ENUM: u8 = 4;
 const TIMESTAMP: u8 = 5;
 const DATE: u8 = 6;
+
+/// The largest whole number a float holds exactly. One beyond it is left for pyarrow to refuse or round.
+const MAX_EXACT_FLOAT: u64 = 1 << 53;
 
 /// One column to read, as `psp.py` describes it: `(name, kind, check_unset, members, names)`.
 struct Spec<'py> {
@@ -115,10 +121,19 @@ unsafe fn write_cell(
 ) -> PyResult<bool> {
     Ok(match spec.kind {
         FLOAT64 => {
-            if ffi::PyFloat_Check(value) == 0 {
+            if ffi::PyFloat_Check(value) != 0 {
+                column.set_f64(row, ffi::PyFloat_AS_DOUBLE(value));
+            } else if ffi::PyLong_CheckExact(value) != 0 {
+                // A whole number in a float field, which nothing but a validating model turns into a float.
+                let mut overflow: c_int = 0;
+                let number = ffi::PyLong_AsLongLongAndOverflow(value, &mut overflow);
+                if overflow != 0 || number.unsigned_abs() > MAX_EXACT_FLOAT {
+                    return Ok(false);
+                }
+                column.set_f64(row, number as f64);
+            } else {
                 return Ok(false);
             }
-            column.set_f64(row, ffi::PyFloat_AS_DOUBLE(value));
             true
         }
         INT64 => {
@@ -184,6 +199,74 @@ unsafe fn write_cell(
     })
 }
 
+/// Writes the cell of one column from a field's value, where null is the field missing and None alike, and
+/// ends its row. `Ok(false)` leaves the batch to pyarrow.
+///
+/// # Safety
+/// `value` is null or a live object, and the GIL is held.
+unsafe fn write_field(
+    py: Python<'_>,
+    spec: &Spec,
+    column: &mut Column,
+    row: usize,
+    value: *mut ffi::PyObject,
+) -> PyResult<bool> {
+    let written = if value.is_null() || value == ffi::Py_None() {
+        column.set_null(row);
+        true
+    } else {
+        write_cell(py, spec, column, row, value)?
+    };
+    if column.kind() == Kind::Text {
+        column.end_text(row);
+    }
+    Ok(written)
+}
+
+/// Reads one record into every column from its attributes. A field with no attribute is a null, as one a
+/// `csp.Struct` leaves unset is. `Ok(false)` leaves the batch to pyarrow, as a dict among the records does.
+fn read_attributes<'py>(
+    specs: &[Spec<'py>],
+    columns: &mut [Column],
+    row: usize,
+    record: &Bound<'py, PyAny>,
+) -> PyResult<bool> {
+    let py = record.py();
+    // SAFETY: `record` is a live object and the GIL is held.
+    if unsafe { ffi::PyDict_Check(record.as_ptr()) } != 0 {
+        // A dict's fields are its items, which pyarrow is given.
+        return Ok(false);
+    }
+    for (spec, column) in specs.iter().zip(columns.iter_mut()) {
+        let value = if record.is_none() {
+            None
+        } else {
+            // SAFETY: `record` is a live object and the GIL is held; the result is a new reference or null.
+            let value = unsafe {
+                Bound::from_owned_ptr_or_opt(
+                    py,
+                    ffi::PyObject_GetAttr(record.as_ptr(), spec.name.as_ptr()),
+                )
+            };
+            if value.is_none() {
+                let error = PyErr::fetch(py);
+                if !error.is_instance_of::<PyAttributeError>(py) {
+                    return Err(error);
+                }
+            }
+            value
+        };
+        // SAFETY: the GIL is held, and `value` is held until its cell is written.
+        let pointer = value
+            .as_ref()
+            .map_or(ptr::null_mut(), |value| value.as_ptr());
+        if !unsafe { write_field(py, spec, column, row, pointer)? } {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Reads one record into every column. `Ok(false)` leaves the batch to pyarrow.
 fn read_record<'py>(
     specs: &[Spec<'py>],
@@ -241,17 +324,8 @@ fn read_record<'py>(
                 }
             }
         }
-        // SAFETY: as above, and `value` is not None.
-        let written = if value.is_null() || value == unsafe { ffi::Py_None() } {
-            column.set_null(row);
-            true
-        } else {
-            unsafe { write_cell(py, spec, column, row, value)? }
-        };
-        if column.kind() == Kind::Text {
-            column.end_text(row);
-        }
-        if !written {
+        // SAFETY: as above.
+        if !unsafe { write_field(py, spec, column, row, value)? } {
             return Ok(false);
         }
     }
@@ -265,13 +339,18 @@ type Buffers<'py> = (
     usize,
 );
 
-/// The Arrow buffers of the plain columns of a list of models, as `(validity, data, text, null_count)` per
+/// The Arrow buffers of the plain columns of a list of records, as `(validity, data, text, null_count)` per
 /// column, or None where pyarrow has to build them.
+///
+/// With `attributes`, each field is read as an attribute of the record and not from its `__dict__`: so
+/// that a property is run, a record with no `__dict__` is read, and none is made for a record to keep.
 #[pyfunction]
+#[pyo3(signature = (records, columns, attributes = false))]
 fn extract<'py>(
     py: Python<'py>,
     records: &Bound<'py, PyList>,
     columns: &Bound<'py, PyTuple>,
+    attributes: bool,
 ) -> PyResult<Option<Bound<'py, PyList>>> {
     let rows = records.len();
     let specs = columns
@@ -281,10 +360,17 @@ fn extract<'py>(
     let mut out: Vec<Column> = specs.iter().map(|spec| spec.column(rows)).collect();
     let check_unset = specs.iter().any(|spec| spec.check_unset);
     for row in 0..rows {
-        // Reading a record can run Python (its fields set, a `utcoffset`) that changes `records`.
-        if records.len() != rows
-            || !read_record(&specs, &mut out, row, &records.get_item(row)?, check_unset)?
-        {
+        // Reading a record can run Python (its fields set, an attribute, a `utcoffset`) that changes `records`.
+        if records.len() != rows {
+            return Ok(None);
+        }
+        let record = records.get_item(row)?;
+        let read = if attributes {
+            read_attributes(&specs, &mut out, row, &record)?
+        } else {
+            read_record(&specs, &mut out, row, &record, check_unset)?
+        };
+        if !read {
             return Ok(None);
         }
     }

@@ -1,7 +1,6 @@
 import threading
 
 import meteorjson
-from typing_extensions import override
 
 from ..struct import GatewayStruct
 
@@ -33,7 +32,3 @@ class Controls(GatewayStruct):
         if self.data_str == "":
             self.data_str = meteorjson.dumps(self.data).decode()
         self.unlock()
-
-    @override
-    def psp_prepare(self):
-        self.update_str()

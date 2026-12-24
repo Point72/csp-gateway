@@ -24,10 +24,13 @@ from starlette.websockets import WebSocketDisconnect
 from typing_extensions import TypeAliasType
 
 from csp_gateway.server import ChannelSelection, GatewayChannels, GatewayModule
+from csp_gateway.server.gateway.csp.transforms import EngineTransform
 from csp_gateway.server.web import GatewayWebApp, get_default_responses
 from csp_gateway.server.web.authorization import ALL_CHANNELS, authorize
-from csp_gateway.utils import PickleableQueue, get_args, get_origin, get_thread
-from csp_gateway.utils.struct.psp import PspArrowEncoder, psp_metadata
+from csp_gateway.utils import PickleableQueue, get_origin, get_thread
+from csp_gateway.utils.struct.psp import PspArrowEncoder, PspEncoder
+from csp_gateway.utils.struct.psp_rows import PspRowsEncoder, row_fields
+from csp_gateway.utils.struct.psp_transforms import PerspectiveTransform
 
 if TYPE_CHECKING:
     from csp_gateway.server.web.spaday_ui import GatewayUI
@@ -46,24 +49,36 @@ _MAX_SHARED_LAYOUT_BYTES = 1024 * 1024
 _MAX_SHARED_LAYOUTS = 1000
 
 
-ChannelGroups = dict[str, list[tuple[PspArrowEncoder, list[str]]]]
+ChannelGroups = dict[str, list[tuple[PspEncoder, list[str]]]]
 
 
-def _encoder_for(row_type: type, excluded_columns: Any) -> PspArrowEncoder:
-    """The row type's own encoder (`PerspectiveUtilityMixin.psp_arrow_encoder`), so struct types can customize it."""
-    make = getattr(row_type, "psp_arrow_encoder", None)
-    return make(excluded_columns) if make is not None else PspArrowEncoder(row_type, excluded_columns)
+def _encoder_for(row_type: type, excluded_columns: Any, transform: PerspectiveTransform | None = None) -> PspEncoder:
+    """The encoder of a channel's records: its transform's, else the one its row type gives."""
+    if transform is not None:
+        return transform.encoder(row_type, excluded_columns)
+    if isinstance(row_type, type) and issubclass(row_type, BaseModel):
+        return PspArrowEncoder(row_type, excluded_columns)
+    if row_fields(row_type) is None:
+        raise TypeError(
+            f"{row_type!r} is not a pydantic model, dataclass, csp.Struct or msgspec.Struct, so its Perspective columns "
+            "have to be declared: annotate the channel as Annotated[ts[...], PerspectiveTransforms.columns(...)]"
+        )
+    return PspRowsEncoder(row_type, excluded_columns)
 
 
 def apply_batch(batch: dict[str, list], channel_groups: ChannelGroups, table_insts: dict[str, Table], partial: Container[str] = ()) -> None:
     """Encode each channel's batch once per encoder, and update every table that encoder feeds.
 
     An encoder feeding one of the `partial` tables leaves out the columns the batch's first record leaves unset.
-    A table whose update fails is logged and passed over, so the other tables still get the batch.
+    A batch that cannot be encoded, or a table whose update fails, is logged and passed over, so the other tables still get the batch.
     """
     for channel, items in batch.items():
         for encoder, table_names in channel_groups[channel]:
-            payload = encoder.encode_ipc(items, any(table_name in partial for table_name in table_names))
+            try:
+                payload = encoder.encode_ipc(items, any(table_name in partial for table_name in table_names))
+            except Exception:
+                log.exception(f"Error encoding channel {channel!r} for perspective tables {table_names}")
+                continue
             for table_name in table_names:
                 try:
                     table_insts[table_name].update(payload)
@@ -282,8 +297,9 @@ class MountPerspectiveTables(GatewayModule):
 
     _layouts: dict[str, str] = PrivateAttr(default={})
     _shared_layouts: OrderedDict[str, dict] = PrivateAttr(default_factory=OrderedDict)
-    _encoders: dict[str, PspArrowEncoder] = PrivateAttr(default_factory=dict)
+    _encoders: dict[str, PspEncoder] = PrivateAttr(default_factory=dict)
     _channel_groups: ChannelGroups = PrivateAttr(default_factory=dict)
+    _sources: dict[str, Any] = PrivateAttr(default_factory=dict)
     _partial_tables: set[str] = PrivateAttr(default_factory=set)
     _table_insts: dict[str, Table] = PrivateAttr(default={})
 
@@ -330,33 +346,51 @@ class MountPerspectiveTables(GatewayModule):
             else self.excluded_table_columns.get(table_name),
         )
 
-    @staticmethod
-    def _row_type(channels: GatewayChannels, channel: str):
-        """The struct type of a channel."""
-        edge = channels.get_channel(channel)
-        if isinstance(edge, dict):
-            if not edge:
-                raise ValueError(f"No keys defined for dict basket channel {channel}.")
-            ts_type = channels.get_channel(channel, next(iter(edge))).tstype.typ
-        else:
-            ts_type = edge.tstype.typ
-        return get_args(ts_type)[0] if get_origin(ts_type) is list else ts_type
+    def _source(self, channels: GatewayChannels, channel: str):
+        """A channel's records as one time series: a dict basket flattened, lists unrolled, and its engine transforms applied."""
+        if channel not in self._sources:
+            edge = channels.get_channel(channel)
+            if isinstance(edge, dict):
+                if not edge:
+                    raise ValueError(f"No keys defined for dict basket channel {channel}.")
+                edge = csp.flatten([channels.get_channel(channel, key) for key in edge])
+            for transform in [None, *type(channels).markers(channel, EngineTransform)]:
+                if transform is not None:
+                    edge = transform.apply(edge)
+                if get_origin(edge.tstype.typ) is list:
+                    edge = csp.unroll(edge)
+            self._sources[channel] = edge
+        return self._sources[channel]
 
     @staticmethod
-    def _table_metadata(channels: GatewayChannels, channel: str, row_type: type, excluded_columns: Any) -> dict[str, Any]:
-        """What Perspective is told of a channel's table: its struct type's `psp_metadata`.
+    def _transform(channels: GatewayChannels, channel: str) -> PerspectiveTransform | None:
+        """The Perspective transform a channel declares in its ``Annotated`` metadata, if any."""
+        transforms = type(channels).markers(channel, PerspectiveTransform)
+        if len(transforms) > 1:
+            raise ValueError(f"Channel {channel!r} declares {len(transforms)} Perspective transforms, and a channel takes one.")
+        return transforms[0] if transforms else None
+
+    def _channel_encoder(self, channels: GatewayChannels, channel: str, excluded_columns: Any) -> PspEncoder:
+        """The encoder for a table of a channel's records."""
+        try:
+            return _encoder_for(self._source(channels, channel).tstype.typ, excluded_columns, self._transform(channels, channel))
+        except TypeError as error:
+            raise TypeError(f"Channel {channel!r} cannot be shown in Perspective: {error}") from error
+
+    @staticmethod
+    def _table_metadata(channels: GatewayChannels, channel: str, encoder: PspEncoder) -> dict[str, Any]:
+        """What Perspective is told of a channel's table: its encoder's `metadata`.
 
         A channel declared with ``Field(description=...)`` is described by that, as two channels can
         carry one struct type.
         """
-        make = getattr(row_type, "psp_metadata", None)
-        metadata = dict(make(excluded_columns) if make is not None else psp_metadata(row_type, excluded_columns))
+        metadata = dict(encoder.metadata())
         field = type(channels).model_fields.get(channel)
         if field is not None and field.description:
             metadata["description"] = field.description
         return metadata
 
-    def _log_table(self, table_name: str, source: str, encoder: PspArrowEncoder | None = None) -> None:
+    def _log_table(self, table_name: str, source: str, encoder: PspEncoder | None = None) -> None:
         """Log a table's architecture and, for one fed by an encoder, the path its records take."""
         config = self._get_effective_config(table_name)
         line = f"Perspective table {table_name!r} from {source}: {config.architecture} architecture"
@@ -364,17 +398,7 @@ class MountPerspectiveTables(GatewayModule):
             line += f"; {encoder.cls.__name__} on the {encoder.describe()}"
         log.info(line)
 
-    def _push_channel(self, channels: GatewayChannels, channel: str) -> None:
-        """Wire a channel (flattened into one stream if it is a dict basket) to the tables it feeds."""
-        edge = channels.get_channel(channel)
-        if isinstance(edge, dict):
-            self.push_to_perspective(csp.flatten([channels.get_channel(channel, key) for key in edge]), channel)
-        elif get_origin(edge.tstype.typ) is list:
-            self.push_to_perspective(csp.unroll(edge), channel)
-        else:
-            self.push_to_perspective(edge, channel)
-
-    def _feed(self, channel: str, table_name: str, encoder: PspArrowEncoder) -> None:
+    def _feed(self, channel: str, table_name: str, encoder: PspEncoder) -> None:
         """Record that `channel` feeds `table_name`, grouped with any other table sharing `encoder`."""
         self._encoders[table_name] = encoder
         groups = self._channel_groups.setdefault(channel, [])
@@ -387,6 +411,7 @@ class MountPerspectiveTables(GatewayModule):
     def _connect_all_tables(self, channels: GatewayChannels) -> None:
         self._channel_groups.clear()
         self._partial_tables.clear()
+        self._sources.clear()
         # Determine primary channels from channel_selection + server_views + tables entries without explicit channel
         selected_channels = set(self.channel_selection.select_from(channels)) | {_["table"] for _ in self.server_views.values()}
         for table_name, config in self.tables.items():
@@ -397,8 +422,7 @@ class MountPerspectiveTables(GatewayModule):
         # Register primary tables (table_name == channel_name)
         for field in selected_channels:
             config = self._get_effective_config(field)
-            row_type = self._row_type(channels, field)
-            encoder = _encoder_for(row_type, config.excluded_columns)
+            encoder = self._channel_encoder(channels, field, config.excluded_columns)
             self.add_table(
                 field,
                 encoder,
@@ -406,7 +430,7 @@ class MountPerspectiveTables(GatewayModule):
                 index=config.index,
                 list_flatten=config.list_flatten,
                 map_flatten=config.map_flatten,
-                metadata=self._table_metadata(channels, field, row_type, config.excluded_columns),
+                metadata=self._table_metadata(channels, field, encoder),
             )
             self._feed(field, field, encoder)
             self._log_table(field, f"channel {field!r}", encoder)
@@ -425,13 +449,10 @@ class MountPerspectiveTables(GatewayModule):
                     f"Ensure '{channel}' is included in the channel selection or as a primary table."
                 )
             config = self._get_effective_config(table_name)
-            row_type = self._row_type(channels, channel)
-            excluded_columns = config.excluded_columns
-            if excluded_columns is not None:
-                encoder = _encoder_for(row_type, excluded_columns)
+            if config.excluded_columns is not None:
+                encoder = self._channel_encoder(channels, channel, config.excluded_columns)
             else:
                 encoder = self._encoders[channel]
-                excluded_columns = self._get_effective_config(channel).excluded_columns
             self.add_table(
                 table_name,
                 encoder,
@@ -439,13 +460,13 @@ class MountPerspectiveTables(GatewayModule):
                 index=config.index,
                 list_flatten=config.list_flatten,
                 map_flatten=config.map_flatten,
-                metadata=self._table_metadata(channels, channel, row_type, excluded_columns),
+                metadata=self._table_metadata(channels, channel, encoder),
             )
             self._feed(channel, table_name, encoder)
             self._log_table(table_name, f"channel {channel!r}", encoder)
 
         for channel in self._channel_groups:
-            self._push_channel(channels, channel)
+            self.push_to_perspective(self._source(channels, channel), channel)
 
     def _add_server_views(self) -> None:
         """Create a table for each server-defined view, from its base table."""
@@ -472,7 +493,7 @@ class MountPerspectiveTables(GatewayModule):
     def add_table(
         self,
         field: str,
-        schema: "PspArrowEncoder | dict",
+        schema: "PspEncoder | dict",
         limit: int | None = None,
         index: str | list[str] | None = None,
         list_flatten: ListFlatten = "cartesian",
@@ -482,14 +503,23 @@ class MountPerspectiveTables(GatewayModule):
         """Create a Perspective table, from an encoder or a Perspective schema.
 
         An encoder's table is created from its nested Arrow schema, so Perspective can check the
-        index against the list columns here, at startup, rather than on the first update. A struct
-        type that overrides `psp_schema` has its table created from that instead.
+        index against the list columns here, at startup, rather than on the first update.
 
         `metadata` is Perspective's: a markdown `description` of the table, and one of each of its
-        `columns` by name. It is fixed for the life of the table.
+        `columns` by name. It is fixed for the life of the table. A description of a column the table
+        does not have is left out, as Perspective refuses it: which columns a list or a map gives
+        depends on `list_flatten` and `map_flatten`.
         """
-        if isinstance(schema, PspArrowEncoder):
-            schema = schema.table_schema()
+        if isinstance(schema, PspEncoder):
+            schema = schema.empty_ipc()
+        if metadata and metadata.get("columns"):
+            probe = self._client.table(schema, list_flatten=list_flatten, map_flatten=map_flatten)
+            columns = set(probe.columns())
+            probe.delete()
+            missing = sorted(set(metadata["columns"]) - columns)
+            if missing:
+                log.info(f"Perspective table {field!r} has no column {missing} to describe, leaving the description out")
+            metadata = {**metadata, "columns": {name: column for name, column in metadata["columns"].items() if name in columns}}
         self._table_insts[field] = self._client.table(
             schema, limit, index, name=field, list_flatten=list_flatten, map_flatten=map_flatten, metadata=metadata
         )

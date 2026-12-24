@@ -8,13 +8,21 @@ try:
     from .fastapi import query_json
     from .id_generator import get_counter
     from .struct import (
+        Column,
         GatewayLookupMixin,
         GatewayPydanticMixin,
         GatewayStruct,
         GatewayStructMixins,
         IdType,
-        PerspectiveUtilityMixin,
+        PerspectiveTransform,
+        PerspectiveTransforms,
+        forget_type_adapter,
+        has_type_adapter,
         is_gateway_struct_like,
+        json_type,
+        register_lookup,
+        type_adapter_for,
+        type_adapter_of,
     )
     from .web.controls import Controls
 except ImportError as error:

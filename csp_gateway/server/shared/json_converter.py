@@ -1,24 +1,28 @@
 import logging
+import sys
 from collections import defaultdict, deque
 from datetime import UTC, datetime, timedelta
 from enum import Enum as PyEnum
-from typing import Any, TypeVar
+from typing import Any, TypeVar, get_args, get_origin
 
 import csp
 import numpy as np
 from ccflow import BaseModel
 from ccflow.serialization import make_ndarray_orjson_valid
-from csp import Enum as CspEnum, ts
+from csp import Enum as CspEnum, Struct as CspStruct, ts
 from csp.impl.types.tstype import isTsType
 from pydantic import BaseModel as PydanticBaseModel, Field, PrivateAttr, TypeAdapter
+from pydantic_core import PydanticSerializationError
 
 from csp_gateway.server.gateway.csp import ChannelsType
 from csp_gateway.server.gateway.csp.channels import _CSP_ENGINE_CYCLE_TIMESTAMP_FIELD
 from csp_gateway.utils import (
+    GatewayLookupMixin,
     get_dict_basket_value_tstype,
     is_dict_basket,
     is_list_basket,
 )
+from csp_gateway.utils.struct.base import type_adapter_for
 
 __all__ = (
     "EncodedEngineCycle",
@@ -89,6 +93,18 @@ def _convert_orjson_compatible(obj: Any):
         return obj.total_seconds()
     if isinstance(obj, np.ndarray):
         return make_ndarray_orjson_valid(obj)
+    if isinstance(obj, CspStruct):
+        try:
+            # As its own adapter writes it, which is how it is read back.
+            return type_adapter_for(obj).dump_python(obj, mode="json")
+        except PydanticSerializationError:
+            # It holds what pydantic has no JSON form for, such as a numpy array: field by field, less the fields it leaves unset.
+            return {name: _convert_orjson_compatible(getattr(obj, name)) for name in type(obj).metadata() if hasattr(obj, name)}
+    msgspec = sys.modules.get("msgspec")
+    if msgspec is not None and isinstance(obj, msgspec.Struct):
+        # With keys as text, which is all a JSON object's keys can be.
+        return msgspec.to_builtins(obj, str_keys=True)
+    # Anything else is the JSON library's to write, as a dataclass is.
     return obj
 
 
@@ -189,6 +205,28 @@ def _deserialize_snapshot(
     return _deserialize_snapshot_dict(encoded_snapshot, typ, log_lagging_engine_cycles)
 
 
+def _exclude_fields(record: Any, fields: set[str], identity: Any) -> None:
+    """Give a replayed record a new id or timestamp, and drop its other `fields`.
+
+    A `GatewayStruct` has both. Any other record has those its channel's `Identity` says it has, and
+    is left as it was recorded where its channel declares none.
+    """
+    is_struct = isinstance(record, GatewayLookupMixin)
+    for field in fields:
+        if field == "id":
+            if is_struct:
+                record.id = record.generate_id()
+            elif identity is not None:
+                identity.renew(record, id=True)
+        elif field == "timestamp":
+            if is_struct:
+                record.timestamp = datetime.now(UTC)
+            elif identity is not None:
+                identity.renew(record, timestamp=True)
+        elif hasattr(record, field):
+            delattr(record, field)
+
+
 class JSONConverter(BaseModel):
     """
     This class is instantiated within a Gateway Module to wire the channel for
@@ -218,6 +256,8 @@ class JSONConverter(BaseModel):
     log_lagging_engine_cycles: bool = Field(False, description="Whether we log when engine cycles are lagging from the current engine time.")
     _decode_channel_dict_basket_keys: dict[str, list[_KEY_TYPE]] = PrivateAttr(default_factory=dict)
     _snapshot_type: type = PrivateAttr(default=None)
+    #: The marked channels already reported as left out of a snapshot, so that each is logged once.
+    _unrecorded: set[str] = PrivateAttr(default_factory=set)
 
     def __init__(self, *a, **kw):
         super().__init__(*a, **kw)
@@ -254,7 +294,13 @@ class JSONConverter(BaseModel):
         if csp.ticked(snapshot):
             dict_basket = getattr(snapshot, field)
             if dict_basket is not None:
-                return {k: v for k, v in dict_basket.items() if v is not None}
+                values = {k: v for k, v in dict_basket.items() if v is not None}
+                if self.decode_exclude_fields:
+                    identity = type(self.channels).identity_of(field)
+                    for value in values.values():
+                        for record in value if isinstance(value, (list, tuple)) else (value,):
+                            _exclude_fields(record, self.decode_exclude_fields, identity)
+                return values
 
     @csp.node
     def _get_non_dict_basket(
@@ -268,15 +314,10 @@ class JSONConverter(BaseModel):
             if pydantic_value is not None:
                 channel_flag_updates = self.flag_updates.get(field, [])
                 value = pydantic_value
-                # TODO: ponder how to better do this
                 if self.decode_exclude_fields:
-                    for exclude_field in self.decode_exclude_fields:
-                        if exclude_field == "id":
-                            value.id = value.generate_id()
-                        elif exclude_field == "timestamp":
-                            value.timestamp = datetime.now(UTC)
-                        elif hasattr(value, exclude_field):
-                            delattr(value, exclude_field)
+                    identity = type(self.channels).identity_of(field)
+                    for record in value if isinstance(value, (list, tuple)) else (value,):
+                        _exclude_fields(record, self.decode_exclude_fields, identity)
                 if isinstance(value, (list, tuple)):
                     for attribute, updated_flag in channel_flag_updates:
                         for obj in value:
@@ -341,6 +382,7 @@ class JSONConverter(BaseModel):
             # having basket_keys means the channel is a dict_basket
             if basket_keys := self._decode_channel_dict_basket_keys.get(field):
                 outer_type = get_dict_basket_value_tstype(outer_type)
+            self._check_can_renew(field, outer_type.typ)
 
             output = self.get_channel_from_snapshot(
                 ts_snapshot_model,
@@ -360,8 +402,47 @@ class JSONConverter(BaseModel):
                 else:
                     values[field][val[0]] = val[1]
             values[_CSP_ENGINE_CYCLE_TIMESTAMP_FIELD] = csp.now()
-            res = self._snapshot_type.model_validate(values).model_dump_json()
+            try:
+                res = self._snapshot_type.model_validate(values).model_dump_json()
+            except Exception:
+                # A record of a channel marked Snapshot() can hold what JSON has no form for, which is only known
+                # once it ticks. The cycle is written without the channels that cannot be, so that the others are
+                # still recorded. Anything else that fails is raised, as it was.
+                failed = [field for field in type(self.channels)._marked_snapshots & values.keys() if not self._can_encode(field, values[field])]
+                if not failed:
+                    raise
+                unreported = [field for field in failed if field not in self._unrecorded]
+                if unreported:
+                    self._unrecorded.update(unreported)
+                    logger.exception(f"Snapshots are written without {sorted(unreported)} in the engine cycles where they cannot be written as JSON")
+                res = self._snapshot_type.model_validate({k: v for k, v in values.items() if k not in failed}).model_dump_json()
             return EncodedEngineCycle(encoding=res + "\n", csp_timestamp=csp.now())  # we manually add the new line at the end
+
+    def _check_can_renew(self, field: str, record_type: Any) -> None:
+        """Raise, as the replay is wired, for a channel whose records are to be given a new id or timestamp and cannot be changed."""
+        identity = type(self.channels).identity_of(field)
+        if not self.decode_exclude_fields or not {"id", "timestamp"} & self.decode_exclude_fields:
+            return
+        if get_origin(record_type) is list:
+            record_type = get_args(record_type)[0]
+        if identity is None:
+            # Only a GatewayStruct has an id and a timestamp with no Identity to say so.
+            is_struct = isinstance(record_type, type) and issubclass(record_type, GatewayLookupMixin)
+            frozen = is_struct and bool(getattr(record_type, "model_config", {}).get("frozen", False))
+        else:
+            frozen = identity.frozen(record_type)
+        if frozen:
+            raise TypeError(
+                f"Channel {field!r} is replayed with a new id or timestamp for each record, and a {record_type.__name__} cannot be changed once made"
+            )
+
+    def _can_encode(self, field: str, value: Any) -> bool:
+        """Whether one channel's value of an engine cycle can be written into a snapshot by itself."""
+        try:
+            self._snapshot_type.model_validate({field: value}).model_dump_json()
+        except Exception:  # noqa: BLE001 -- any failure to validate or serialize means it cannot be written
+            return False
+        return True
 
     def __hash__(self):
         # So that csp doesn't complain about inability to memoize

@@ -146,6 +146,14 @@ it empty (`?id=`) is the empty-list case.
 | `GET`                               | `stage_list`                                                 |
 | `PUT`                               | `stage_lookup`                                               |
 
+On a `ts[List[T]]` channel the body of a `POST` or a `DELETE` is one struct or a list of them. A list
+is staged whole or not at all: each struct is checked for an id, and for an id already in use, before
+any is staged. An empty list returns `400`.
+
+A struct is staged by its `id` field, whatever its type. A channel whose records keep their id in
+another field says which with an [`Identity`](Overview#markers) marker, and its staging areas then
+hold one item for each id: an item staged with the id of one already in an area takes its place.
+
 A validator rejecting a staged struct surfaces as a `422`; see
 [Develop](Develop#Custom-Struct-Validators).
 

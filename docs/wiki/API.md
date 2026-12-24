@@ -19,7 +19,7 @@ As described in [Overview#Channels](Overview#Channels), the `csp-gateway` REST A
 - **state** (`GET`, `/api/v1/state/<channel>`): Get the accumulated state for any channel
 - **stage** (`POST`/`DELETE`/`PATCH`/`GET`/`PUT`, `/api/v1/stage/<channel>`): Manage staged structs on a channel before releasing them into the graph
 - **send** (`POST`, `/api/v1/send/<channel>`): Send a new datum as a tick into the running csp graph
-- **lookup** (`POST`, `/api/v1/lookup/<channel>/<gateway struct ID>`): Lookup an individual GatewayStruct by its required `id` field
+- **lookup** (`POST`, `/api/v1/lookup/<channel>/<gateway struct ID>`): Lookup an individual record by its `id`: a GatewayStruct's own, or the one its channel's [`Identity`](Overview#markers) declares
 
 > [!NOTE]
 >

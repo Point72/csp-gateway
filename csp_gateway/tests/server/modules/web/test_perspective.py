@@ -4,7 +4,7 @@ import time
 from datetime import UTC, date, datetime, timedelta, timezone
 from enum import Enum, auto
 from types import SimpleNamespace
-from typing import Annotated, ClassVar, Literal
+from typing import Annotated, Literal
 from unittest.mock import MagicMock
 
 import csp
@@ -19,17 +19,23 @@ from perspective import PerspectiveError, Server
 from pydantic import BaseModel, ConfigDict, Field, PlainSerializer, field_serializer, model_serializer
 
 from csp_gateway import (
+    ChannelSelection,
+    Column,
     Gateway,
     GatewayChannels,
     GatewayModule,
     GatewayStruct,
     MountPerspectiveTables,
+    PerspectiveTransform,
+    PerspectiveTransforms,
+    Stage,
+    State,
     TableConfig,
 )
 from csp_gateway.server.modules.web.perspective import apply_batch, migrate_perspective_layout
 from csp_gateway.testing.harness import GatewayTestHarness
 from csp_gateway.utils.struct import psp as psp_module
-from csp_gateway.utils.struct.psp import PspArrowEncoder, PspField, psp_arrow_type, psp_schema
+from csp_gateway.utils.struct.psp import PspArrowEncoder, psp_arrow_type, psp_schema
 
 
 class MyTestEnum(Enum):
@@ -80,7 +86,7 @@ class MyPyArrowStruct(GatewayStruct):
 
 def _table(cls, items, excluded=None, **kwargs):
     module = _ModuleStub()
-    encoder = cls.psp_arrow_encoder(excluded)
+    encoder = PspArrowEncoder(cls, excluded)
     MountPerspectiveTables.add_table(module, "t", encoder, **kwargs)
     table = module._table_insts["t"]
     if items:
@@ -134,7 +140,7 @@ def test_inherited_container_annotation_schema():
     class ChildStruct(GatewayStruct, BaseModelWithContainer):
         pass
 
-    schema = ChildStruct.psp_schema()
+    schema = psp_schema(ChildStruct)
     # Ensure container element type is preserved as int, not str
     assert schema["arr"] is int
 
@@ -146,7 +152,7 @@ def test_csp_enum_schema():
     class StructWithCspEnum(GatewayStruct):
         status: Status
 
-    assert StructWithCspEnum.psp_schema()["status"] is str
+    assert psp_schema(StructWithCspEnum)["status"] is str
 
 
 def test_annotated_csp_enum_array_schema():
@@ -158,7 +164,7 @@ def test_annotated_csp_enum_array_schema():
         statuses: Annotated[Numpy1DArray[Status], Field(description="Statuses")]
         values: Annotated[Numpy1DArray[float], Field(description="Values")]
 
-    schema = StructWithCspEnumArray.psp_schema()
+    schema = psp_schema(StructWithCspEnumArray)
     assert schema["statuses"] is str
     assert schema["values"] is float
 
@@ -170,7 +176,7 @@ def test_optional_annotated_array_schema():
     class StructWithOptionalArray(GatewayStruct):
         values: Annotated[Numpy1DArray[float], Field(description="Values")] | None = None
 
-    assert StructWithOptionalArray.psp_schema()["values"] is float
+    assert psp_schema(StructWithOptionalArray)["values"] is float
 
 
 def test_inherited_ndarray_annotation_schema():
@@ -184,7 +190,7 @@ def test_inherited_ndarray_annotation_schema():
     class ChildStruct(GatewayStruct, BaseModelWithArray):
         pass
 
-    schema = ChildStruct.psp_schema()
+    schema = psp_schema(ChildStruct)
     # Ensure ndarray element type is preserved as float, not str
     assert schema["arr_nd"] is float
 
@@ -198,7 +204,7 @@ def test_inherited_container_on_gatewaystruct():
     class ChildGS(ParentGS):
         pass
 
-    schema = ChildGS.psp_schema()
+    schema = psp_schema(ChildGS)
     assert schema["arr"] is int
 
 
@@ -209,12 +215,12 @@ def test_inherited_ndarray_on_gatewaystruct():
     class ChildGSArr(ParentGSArr):
         pass
 
-    schema = ChildGSArr.psp_schema()
+    schema = psp_schema(ChildGSArr)
     assert schema["arr_nd"] is float
 
 
 def test_recursive_perspective_schema():
-    schema = MyTestStruct.psp_schema()
+    schema = psp_schema(MyTestStruct)
     assert isinstance(schema, dict)
     assert schema == {
         "id": str,
@@ -227,7 +233,7 @@ def test_recursive_perspective_schema():
         "z": str,
     }
 
-    schema = MyTestOptionalStruct.psp_schema()
+    schema = psp_schema(MyTestOptionalStruct)
     assert isinstance(schema, dict)
     assert schema == {
         "id": str,
@@ -290,13 +296,13 @@ def test_recursive_perspective_flattening():
     assert rows[0]["z"] == "b"
 
     o = MyTestStruct(ncsp_sub=object(), timestamp=now)
-    assert "ncsp_sub" not in MyTestStruct.psp_schema()
+    assert "ncsp_sub" not in psp_schema(MyTestStruct)
     assert _records(MyTestStruct, [o])[0]["id"] == o.id
 
 
 def test_table_columns_match_flattened_schema():
     for cls in (MyTestStruct, MyTestOptionalStruct):
-        assert sorted(_table(cls, []).schema()) == sorted(cls.psp_schema())
+        assert sorted(_table(cls, []).schema()) == sorted(psp_schema(cls))
 
 
 def test_multiple_lists_combine_as_a_cartesian_product():
@@ -316,7 +322,7 @@ def test_list_of_structs_flattens_under_the_field_name():
     class Order(GatewayStruct):
         items: list[Item]
 
-    assert Order.psp_schema().keys() >= {"items.k", "items.v"}
+    assert psp_schema(Order).keys() >= {"items.k", "items.v"}
     rows = _records(Order, [Order(items=[Item(k="a", v=1), Item(k="b", v=2)])])
     assert [(r["items.k"], r["items.v"]) for r in rows] == [("a", 1), ("b", 2)]
 
@@ -326,7 +332,7 @@ def test_dicts_are_json_strings_and_none_is_null():
         data: dict = None
         name: str = None
 
-    assert WithDict.psp_schema()["data"] is str
+    assert psp_schema(WithDict)["data"] is str
     rows = _records(WithDict, [WithDict(data={"a": 1, "b": [1, 2]}, name="x"), WithDict()])
     assert meteorjson.loads(rows[0]["data"]) == {"a": 1, "b": [1, 2]}
     assert rows[1]["data"] is None and rows[1]["name"] is None
@@ -336,9 +342,9 @@ def test_dicts_of_scalars_are_arrow_maps_shown_as_json():
     class WithMap(GatewayStruct):
         tags: dict[str, int] = None
 
-    encoder = WithMap.psp_arrow_encoder()
+    encoder = PspArrowEncoder(WithMap)
     assert encoder.schema.field("tags").type == pyarrow.map_(pyarrow.string(), pyarrow.int64())
-    assert WithMap.psp_schema()["tags"] is str
+    assert psp_schema(WithMap)["tags"] is str
     rows = _records(WithMap, [WithMap(tags={"a": 1, "b": 2}), WithMap()])
     assert meteorjson.loads(rows[0]["tags"]) == {"a": 1, "b": 2}
     assert rows[1]["tags"] is None
@@ -352,31 +358,31 @@ def test_unset_fields_are_null():
 def test_exclusions_drop_nested_columns():
     excluded = {"sub": {"y"}, "z": True}
     columns = _table(MyTestStruct, [], excluded).schema()
-    assert sorted(columns) == sorted(MyTestStruct.psp_schema(excluded))
+    assert sorted(columns) == sorted(psp_schema(MyTestStruct, excluded))
     assert "sub.y" not in columns and "z" not in columns
 
 
 def test_exclude_columns_schema():
-    res = MyTestStruct.psp_schema()
+    res = psp_schema(MyTestStruct)
     assert set(res.keys()) == {"z", "sub.y", "sub.x", "sub.z", "id", "timestamp", "sub.id", "sub.timestamp"}
 
-    res = MyTestStruct.psp_schema({"z"})
+    res = psp_schema(MyTestStruct, {"z"})
     assert set(res.keys()) == {"sub.y", "sub.x", "sub.z", "id", "timestamp", "sub.id", "sub.timestamp"}
 
-    res = MyTestStruct.psp_schema({"sub"})
+    res = psp_schema(MyTestStruct, {"sub"})
     assert set(res.keys()) == {"z", "id", "timestamp"}
 
-    res = MyTestStruct.psp_schema({"sub": {"x"}})
+    res = psp_schema(MyTestStruct, {"sub": {"x"}})
     assert set(res.keys()) == {"z", "sub.y", "sub.z", "id", "timestamp", "sub.id", "sub.timestamp"}
 
-    res = MyTestStruct.psp_schema({"sub": {"x"}, "z": True})
+    res = psp_schema(MyTestStruct, {"sub": {"x"}, "z": True})
     assert set(res.keys()) == {"sub.y", "sub.z", "id", "timestamp", "sub.id", "sub.timestamp"}
 
 
 def test_pyarrow_conversion():
     now = datetime.now(UTC)
     now_date = now.date()
-    encoder = MyPyArrowStruct.psp_arrow_encoder()
+    encoder = PspArrowEncoder(MyPyArrowStruct)
     assert encoder.schema.field("d").type == pyarrow.date32()
 
     o = MyPyArrowStruct(timestamp=now, d=now_date)
@@ -404,12 +410,12 @@ def test_composite_index_keys_rows_by_every_field():
     rows = [Quote(venue="A", symbol="X", px=1.0), Quote(venue="A", symbol="Y", px=2.0), Quote(venue="A", symbol="X", px=3.0)]
     table = _table(Quote, rows, index=["venue", "symbol"])
     assert sorted((r["symbol"], r["px"]) for r in table.view().to_records()) == [("X", 3.0), ("Y", 2.0)]
-    assert sorted(table.schema()) == sorted(Quote.psp_schema())
+    assert sorted(table.schema()) == sorted(psp_schema(Quote))
 
 
 def test_indexed_table_with_list_columns_is_rejected_at_creation():
     with pytest.raises(Exception, match="expanded list column"):
-        MountPerspectiveTables.add_table(_ModuleStub(), "t", MyTestStruct.psp_arrow_encoder(), index="id")
+        MountPerspectiveTables.add_table(_ModuleStub(), "t", PspArrowEncoder(MyTestStruct), index="id")
 
 
 def test_index_on_a_list_column_is_allowed():
@@ -421,9 +427,9 @@ def test_index_on_a_list_column_is_allowed():
         items: list[Item]
 
     module = _ModuleStub()
-    MountPerspectiveTables.add_table(module, "orders", Order.psp_arrow_encoder(), index="items.k")
+    MountPerspectiveTables.add_table(module, "orders", PspArrowEncoder(Order), index="items.k")
     table = module._table_insts["orders"]
-    table.update(Order.psp_arrow_encoder().encode([Order(items=[Item(k="a", v=1), Item(k="b", v=2)])]))
+    table.update(PspArrowEncoder(Order).encode([Order(items=[Item(k="a", v=1), Item(k="b", v=2)])]))
     assert table.size() == 2
 
 
@@ -434,7 +440,7 @@ class TestListFlatten:
 
     def _module(self, **kwargs):
         module = _ModuleStub()
-        encoder = self.Tagged.psp_arrow_encoder()
+        encoder = PspArrowEncoder(self.Tagged)
         MountPerspectiveTables.add_table(module, "t", encoder, **kwargs)
         return module._table_insts["t"], encoder
 
@@ -503,7 +509,7 @@ class TestIndexAndLimit:
         config = module._get_effective_config("a")
         assert (config.index, config.limit) == ("id", 5)
         with pytest.raises(ValueError, match="both `limit` and `index`"):
-            MountPerspectiveTables.add_table(_ModuleStub(), "a", MyTestOptionalSubStruct.psp_arrow_encoder(), limit=5, index="id")
+            MountPerspectiveTables.add_table(_ModuleStub(), "a", PspArrowEncoder(MyTestOptionalSubStruct), limit=5, index="id")
 
 
 @pytest.mark.parametrize("use_external_perspective", [True, False])
@@ -1094,14 +1100,6 @@ class _Serialized(GatewayStruct):
         return value * 2
 
 
-class _Prepared(GatewayStruct):
-    data: dict = {}
-    data_str: str = ""
-
-    def psp_prepare(self):
-        self.data_str = meteorjson.dumps(self.data).decode()
-
-
 def _wide_records():
     now = datetime(2026, 11, 16, 12, 0, 0)
     leaf = _Leaf(n=1, when=now)
@@ -1134,7 +1132,7 @@ class TestAttributeEncoder:
     def test_encoding_makes_no_per_record_objects_for_the_garbage_collector(self):
         now = datetime(2026, 11, 16, 12, 0, 0)
         records = [_HoldsLeaf(x=i, leaf=_Leaf(n=i, when=now)) for i in range(5_000)] + [_HoldsLeaf(leaf=_Leaf()) for _ in range(5_000)]
-        encoder = _HoldsLeaf.psp_arrow_encoder()
+        encoder = PspArrowEncoder(_HoldsLeaf)
         assert encoder._attributes is not None
         collections = []
 
@@ -1157,11 +1155,6 @@ class TestAttributeEncoder:
         assert len(collections) < 10, collections
         assert encoder.encode(records).to_pylist() == encoder._encode_dumped(records).to_pylist()
 
-    def test_psp_prepare_runs_before_attributes_are_read(self):
-        encoder = _Prepared.psp_arrow_encoder()
-        assert encoder._attributes is not None
-        assert encoder.encode([_Prepared(data={"a": 1})]).to_pylist()[0]["data_str"] == '{"a":1}'
-
 
 class _TextUnion(GatewayStruct):
     tenor: str | _CspColor | None = None
@@ -1174,68 +1167,44 @@ class _Part(GatewayStruct):
     qty: float
 
 
-def _summarize_parts(parts: list) -> str | None:
-    return " | ".join(f"{part['name']} {part['color'].name} {part['qty']:g}" for part in parts) or None
-
-
 class _Summarized(GatewayStruct):
-    parts: list[_Part] = []
-
-    @classmethod
-    def psp_field_overrides(cls, excluded_columns=None):
-        return {"parts": PspField(pyarrow.string(), _summarize_parts)}
-
-
-class _Params(GatewayStruct):
-    KNOWN: ClassVar[dict[str, type]] = {"limit": float, "venues": list[str], "start": datetime}
-    params: dict = {}
-
-    @classmethod
-    def psp_field_overrides(cls, excluded_columns=None):
-        sub = excluded_columns.get("params") if isinstance(excluded_columns, dict) else None
-        known = {key: py for key, py in cls.KNOWN.items() if not (isinstance(sub, (set, dict)) and key in sub)}
-        arrow_type = pyarrow.struct([(key, psp_arrow_type(py)) for key, py in known.items()])
-        return {"params": PspField(arrow_type, lambda value: {key: value.get(key) for key in known})}
-
-
-class _HoldsParams(GatewayStruct):
-    x: int
-    algo: _Params
-
-
-def _summarize_part_structs(parts: list) -> str | None:
-    assert all(isinstance(part, _Part) for part in parts)
-    return " | ".join(f"{part.name} {part.color.name} {part.qty:g}" for part in parts) or None
-
-
-class _RawSummarized(GatewayStruct):
     x: int = 0
     parts: list[_Part] = []
 
-    @classmethod
-    def psp_field_overrides(cls, excluded_columns=None):
-        return {"parts": PspField(pyarrow.string(), _summarize_part_structs, raw=True)}
+
+def _summarize_parts(record: _Summarized) -> str | None:
+    assert all(isinstance(part, _Part) for part in record.parts)
+    return " | ".join(f"{part.name} {part.color.name} {part.qty:g}" for part in record.parts) or None
 
 
-class _HoldsRaw(GatewayStruct):
-    one: _RawSummarized
-    many: list[_RawSummarized] = []
+_SUMMARY = PerspectiveTransforms.columns(parts=Column(str, _summarize_parts))
 
 
-class _RawUnset(GatewayStruct):
+class _Tagged(GatewayStruct):
     tags: list[str]
-
-    @classmethod
-    def psp_field_overrides(cls, excluded_columns=None):
-        return {"tags": PspField(pyarrow.string(), ",".join, raw=True)}
-
-
-class _RawAsIs(GatewayStruct):
+    colors: list[_Color] = []
     limits: dict = {}
+    parts: list[_Part] = []
 
-    @classmethod
-    def psp_field_overrides(cls, excluded_columns=None):
-        return {"limits": PspField(pyarrow.struct([("low", pyarrow.float64()), ("high", pyarrow.float64())]), raw=True)}
+
+class _Book:
+    """A book of positions, of no base class."""
+
+    def __init__(self, account=None, total=None, legs=()):
+        if account is not None:
+            self.account = account
+        self.total = total
+        self.legs = list(legs)
+
+
+_BOOK_COLUMNS = PerspectiveTransforms.columns(
+    account=str, total=float, legs=Column(list[float], lambda book: book.legs), n=Column(int, lambda book: len(book.legs))
+)
+_BOOK_SCHEMA = pyarrow.schema([("account", pyarrow.string()), ("total", pyarrow.float64())])
+
+
+def _book_table(books: list) -> pyarrow.Table:
+    return pyarrow.Table.from_arrays([pyarrow.array([b.account for b in books]), pyarrow.array([b.total for b in books])], schema=_BOOK_SCHEMA)
 
 
 def _two_parts():
@@ -1245,107 +1214,28 @@ def _two_parts():
 class TestFieldOverrides:
     @staticmethod
     def _both(struct_type, records, excluded=None):
-        encoder = struct_type.psp_arrow_encoder(excluded)
+        encoder = PspArrowEncoder(struct_type, excluded)
         fast, dumped = encoder.encode(records).to_pylist(), encoder._encode_dumped(records).to_pylist()
         assert encoder._attributes is not None
         assert fast == dumped
         return fast
 
     def test_text_unions_are_one_text_column(self):
-        schema = _TextUnion.psp_schema()
+        schema = psp_schema(_TextUnion)
         assert schema["tenor"] is str and schema["shade"] is str
         rows = self._both(_TextUnion, [_TextUnion(tenor=_CspColor.RED, shade=_Color.BLUE), _TextUnion(tenor="3M"), _TextUnion()])
         assert [(row["tenor"], row["shade"]) for row in rows] == [("RED", "BLUE"), ("3M", "plain"), (None, "plain")]
         assert _records(_TextUnion, [_TextUnion(tenor=_CspColor.BLUE)])[0]["tenor"] == "BLUE"
 
     def test_text_unions_can_be_excluded(self):
-        assert "tenor" not in _TextUnion.psp_schema({"tenor"})
-        assert "tenor" not in _TextUnion.psp_arrow_encoder({"tenor"}).schema.names
+        assert "tenor" not in psp_schema(_TextUnion, {"tenor"})
+        assert "tenor" not in PspArrowEncoder(_TextUnion, {"tenor"}).schema.names
 
     def test_unions_of_other_types_are_still_dropped(self):
         class Mixed(GatewayStruct):
             v: str | int = 0
 
-        assert "v" not in Mixed.psp_schema()
-
-    def test_override_replaces_a_list_of_structs_with_one_column(self):
-        assert _Summarized.psp_schema()["parts"] is str
-        assert not [key for key in _Summarized.psp_schema() if key.startswith("parts.")]
-        records = [_Summarized(parts=[_Part(name="a", color=_Color.RED, qty=1), _Part(name="b", color=_Color.BLUE, qty=2.5)]), _Summarized()]
-        rows = self._both(_Summarized, records)
-        assert [row["parts"] for row in rows] == ["a RED 1 | b BLUE 2.5", None]
-        assert _table(_Summarized, records, index="id").size() == 2
-
-    def test_override_can_be_excluded(self):
-        assert "parts" not in _Summarized.psp_schema({"parts"})
-        assert "parts" not in _Summarized.psp_arrow_encoder({"parts"}).schema.names
-
-    def test_override_applies_where_the_struct_type_is_nested(self):
-        start = datetime(2026, 11, 23, 9, 30, tzinfo=UTC)
-        records = [
-            _HoldsParams(x=1, algo=_Params(params={"limit": 2, "venues": ["X", "Y"], "start": start, "unknown": 1})),
-            _HoldsParams(x=2, algo=_Params(params={})),
-        ]
-        schema = _HoldsParams.psp_schema()
-        assert {key: schema[key] for key in schema if key.startswith("algo.params")} == {
-            "algo.params.limit": float,
-            "algo.params.venues": str,
-            "algo.params.start": datetime,
-        }
-        rows = self._both(_HoldsParams, records)
-        assert rows[0]["algo"]["params"] == {"limit": 2.0, "venues": ["X", "Y"], "start": start}
-        assert rows[1]["algo"]["params"] == {"limit": None, "venues": None, "start": None}
-        table = _table(_HoldsParams, records, index="id", list_flatten="stringify")
-        assert table.size() == 2
-        assert table.schema()["algo.params.limit"] == "float"
-        assert table.schema()["algo.params.start"] == "datetime"
-
-    def test_partial_exclusions_reach_the_override(self):
-        schema = _HoldsParams.psp_schema({"algo": {"params": {"venues": True}}})
-        assert "algo.params.venues" not in schema
-        assert "algo.params.limit" in schema
-
-    def test_raw_override_gets_the_attribute(self):
-        assert _RawSummarized.psp_schema()["parts"] is str
-        records = [_RawSummarized(parts=_two_parts()), _RawSummarized()]
-        rows = self._both(_RawSummarized, records)
-        assert [row["parts"] for row in rows] == ["a RED 1 | b BLUE 2.5", None]
-        dumped = self._both(_Summarized, [_Summarized(parts=_two_parts()), _Summarized()])
-        assert [row["parts"] for row in rows] == [row["parts"] for row in dumped]
-        assert _table(_RawSummarized, records, index="id").size() == 2
-
-    def test_raw_override_does_not_dump_the_records(self, monkeypatch):
-        encoder = _RawSummarized.psp_arrow_encoder()
-        assert encoder._attributes is not None
-        records = [_RawSummarized(parts=_two_parts())]
-
-        def no_dump(self, *args, **kwargs):
-            raise AssertionError("a raw override is read from the attribute")
-
-        monkeypatch.setattr(_RawSummarized, "model_dump", no_dump)
-        assert encoder.encode(records).to_pylist()[0]["parts"] == "a RED 1 | b BLUE 2.5"
-
-    def test_raw_override_applies_where_the_struct_type_is_nested(self):
-        one = _RawSummarized(x=1, parts=_two_parts())
-        records = [_HoldsRaw(one=one, many=[_RawSummarized(x=2, parts=_two_parts()[:1]), _RawSummarized(x=3)]), _HoldsRaw(one=_RawSummarized())]
-        rows = self._both(_HoldsRaw, records)
-        assert rows[0]["one"]["parts"] == "a RED 1 | b BLUE 2.5"
-        assert [inner["parts"] for inner in rows[0]["many"]] == ["a RED 1", None]
-        assert rows[1]["one"]["parts"] is None and rows[1]["many"] == []
-
-    def test_raw_override_is_null_where_the_field_is_unset(self):
-        rows = self._both(_RawUnset, [_RawUnset(), _RawUnset(tags=["a", "b"]), _RawUnset(tags=[])])
-        assert [row["tags"] for row in rows] == [None, "a,b", ""]
-
-    def test_raw_override_without_convert_uses_the_attribute(self):
-        rows = self._both(_RawAsIs, [_RawAsIs(limits={"low": 1, "high": 2.5}), _RawAsIs(limits={"low": 3})])
-        assert [row["limits"] for row in rows] == [{"low": 1.0, "high": 2.5}, {"low": 3.0, "high": None}]
-
-    def test_raw_override_can_be_excluded(self):
-        assert "parts" not in _RawSummarized.psp_schema({"parts"})
-        encoder = _RawSummarized.psp_arrow_encoder({"parts"})
-        assert "parts" not in encoder.schema.names
-        assert encoder._dumped_rows._fill_raw is None
+        assert "v" not in psp_schema(Mixed)
 
     def test_psp_arrow_type(self):
         assert psp_arrow_type(float) == pyarrow.float64()
@@ -1356,19 +1246,358 @@ class TestFieldOverrides:
         assert psp_arrow_type(dict) is None
         assert psp_arrow_type(_Color) is None
 
-    def test_module_builds_encoders_through_the_row_type(self):
-        from csp_gateway.server.modules.web.perspective import _encoder_for
 
-        class Customized(GatewayStruct):
-            a: int = 0
-            b: int = 0
+class _TransformedChannels(GatewayChannels):
+    summarized: Annotated[ts[_Summarized], _SUMMARY] = None
+    stateful: Annotated[ts[_Summarized], State(keyby="id"), _SUMMARY, Stage()] = None
+    books: Annotated[ts[_Book], _BOOK_COLUMNS] = None
+    book_list: Annotated[ts[list[_Book]], PerspectiveTransforms.batch(_BOOK_SCHEMA, _book_table)] = None
 
-            @classmethod
-            def psp_arrow_encoder(cls, excluded_columns=None):
-                return super().psp_arrow_encoder({"b"} | set(excluded_columns or ()))
 
-        assert "b" not in _encoder_for(Customized, None).schema.names
-        assert "a" in _encoder_for(Customized, None).schema.names
+class _RefusedChannels(GatewayChannels):
+    undeclared: ts[_Book] = None
+    twice: Annotated[ts[_Summarized], _SUMMARY, PerspectiveTransforms.stringify_lists()] = None
+
+
+class TestPerspectiveTransforms:
+    @staticmethod
+    def _both(encoder, records):
+        fast, dumped = encoder.encode(records).to_pylist(), encoder._encode_dumped(records).to_pylist()
+        assert encoder._attributes is not None
+        assert fast == dumped
+        return fast
+
+    def test_a_column_takes_the_place_of_a_field(self):
+        encoder = _SUMMARY.encoder(_Summarized)
+        assert encoder.schema.field("parts").type == pyarrow.string()
+        records = [_Summarized(parts=_two_parts()), _Summarized()]
+        assert [row["parts"] for row in self._both(encoder, records)] == ["a RED 1 | b BLUE 2.5", None]
+        table = Server().new_local_client().table(encoder.empty_ipc(), index="id")
+        table.update(encoder.encode_ipc(records))
+        assert table.size() == 2 and table.schema()["parts"] == "string"
+
+    def test_a_column_does_not_dump_the_records(self, monkeypatch):
+        encoder = _SUMMARY.encoder(_Summarized)
+
+        def no_dump(self, *args, **kwargs):
+            raise AssertionError("a declared column is read off the record")
+
+        monkeypatch.setattr(_Summarized, "model_dump", no_dump)
+        assert encoder.encode([_Summarized(parts=_two_parts())]).to_pylist()[0]["parts"] == "a RED 1 | b BLUE 2.5"
+
+    def test_a_column_can_be_excluded(self):
+        encoder = _SUMMARY.encoder(_Summarized, {"parts"})
+        assert "parts" not in encoder.schema.names
+        assert encoder._dumped_rows._fill_declared is None
+
+    def test_a_column_that_is_no_field_follows_the_fields(self):
+        encoder = PerspectiveTransforms.columns(count=Column(int, lambda record: len(record.parts))).encoder(_Summarized)
+        assert encoder.schema.names == ["id", "timestamp", "x", "parts", "count"]
+        rows = self._both(encoder, [_Summarized(parts=_two_parts()), _Summarized()])
+        assert [row["count"] for row in rows] == [2, 0]
+        assert "count" not in PerspectiveTransforms.columns(count=int).encoder(_Summarized, {"count"}).schema.names
+
+    def test_a_column_of_a_type_alone_reads_the_attribute(self):
+        limits = pyarrow.struct([("low", pyarrow.float64()), ("high", pyarrow.float64())])
+        encoder = PerspectiveTransforms.columns({"limits": limits}).encoder(_Tagged)
+        rows = self._both(encoder, [_Tagged(limits={"low": 1, "high": 2.5}), _Tagged(limits={"low": 3})])
+        assert [row["limits"] for row in rows] == [{"low": 1.0, "high": 2.5}, {"low": 3.0, "high": None}]
+        table = Server().new_local_client().table(encoder.empty_ipc())
+        assert (table.schema()["limits.low"], table.schema()["limits.high"]) == ("float", "float")
+
+    def test_a_column_that_reads_an_unset_field_is_left_out_of_a_partial_batch(self):
+        count = Column(int, lambda record: len(record.tags or ()))
+        records = [_Tagged(id="a"), _Tagged(id="b", tags=["x"])]
+        for transform in (PerspectiveTransforms.columns(tags=list[str], n=count), PerspectiveTransforms.stringify_lists()):
+            encoder = transform.encoder(_Tagged)
+            assert encoder.encode(records).column("tags").to_pylist()[0] is None
+            partial = encoder.encode(records, partial=True)
+            assert "tags" not in partial.column_names
+            assert encoder._encode_dumped(records, partial=True).column_names == partial.column_names
+            assert encoder.encode(records[::-1], partial=True).column("tags").to_pylist()[1] is None
+        # The column that is no field is computed whatever the record sets.
+        assert partial.column_names[-1] != "n" and PerspectiveTransforms.columns(n=count).encoder(_Tagged).encode(records, partial=True).column(
+            "n"
+        ).to_pylist() == [0, 1]
+
+    def test_a_computed_column_is_sent_whatever_the_record_sets(self):
+        """One in place of an unset field included, as the index of a table can be."""
+        key = Column(str, lambda record: f"{record.id}/{len(record.tags or ())}")
+        encoder = PerspectiveTransforms.columns(tags=key).encoder(_Tagged)
+        table = Server().new_local_client().table(encoder.empty_ipc(), index="tags", list_flatten="stringify")
+        for record in (_Tagged(id="a"), _Tagged(id="b"), _Tagged(id="a", limits={"x": 1})):
+            table.update(encoder.encode_ipc([record], partial=True))
+            assert (
+                encoder._encode_dumped([record], partial=True).column("tags").to_pylist()
+                == encoder.encode([record], partial=True).column("tags").to_pylist()
+            )
+        assert sorted(row["tags"] for row in table.view().to_records()) == ["a/0", "b/0"]
+
+    def test_a_column_reads_a_field_that_model_dump_leaves_out(self):
+        class Hidden(GatewayStruct):
+            secret: str = Field("s", exclude=True)
+            x: int = 0
+
+            @model_serializer(mode="wrap")
+            def _as_is(self, handler):
+                return handler(self)
+
+        encoder = PerspectiveTransforms.columns(secret=str).encoder(Hidden)
+        assert encoder._attributes is None
+        assert encoder.encode([Hidden(secret="shh")], partial=True).column("secret").to_pylist() == ["shh"]
+
+    def test_the_model_dump_path_warns_of_a_dropped_field_once(self, caplog):
+        class Dumped(_Tagged):
+            def _implicitly_unset(self):
+                return super()._implicitly_unset()
+
+        encoder = PerspectiveTransforms.stringify_lists().encoder(Dumped)
+        assert encoder._attributes is None
+        with caplog.at_level("WARNING"):
+            encoder.encode([Dumped(id="a")], partial=True)
+        assert "dropped" not in caplog.text
+        with caplog.at_level("WARNING"):
+            encoder.encode([Dumped(id="a"), Dumped(id="b", tags=["x"])], partial=True)
+        assert "dropped ['tags']" in caplog.text
+
+    @pytest.mark.parametrize("transform", [PerspectiveTransforms.stringify_lists(), PerspectiveTransforms.columns(tags=list[str])])
+    def test_a_partial_update_keeps_the_value_of_a_declared_column(self, transform):
+        encoder = transform.encoder(_Tagged)
+        table = Server().new_local_client().table(encoder.empty_ipc(), index="id", list_flatten="stringify")
+        table.update(encoder.encode_ipc([_Tagged(id="a", tags=["kept"], limits={"x": 1})], partial=True))
+        table.update(encoder.encode_ipc([_Tagged(id="a", limits={"x": 2})], partial=True))
+        (row,) = table.view().to_records()
+        assert row["tags"] in ("[kept]", '["kept"]') and row["limits"] == '{"x":2}'
+
+    def test_a_described_column_that_perspective_flattens(self):
+        class Keyed(GatewayStruct):
+            tags: dict = Field(default_factory=dict, description="The tags.")
+            name: str = Field("", description="The name.")
+
+        struct = pyarrow.struct([("x", pyarrow.int64())])
+        columns = PerspectiveTransforms.columns(
+            tags=struct, legs=Column(pyarrow.list_(struct), lambda record: [], description="Legs."), n=Column(int, description="N.")
+        )
+        for cls in (Keyed, _Book):
+            encoder = columns.encoder(cls)
+            described = {"name": {"description": "The name."}, "n": {"description": "N."}} if cls is Keyed else {"n": {"description": "N."}}
+            assert encoder.metadata()["columns"] == described
+            Server().new_local_client().table(encoder.empty_ipc(), metadata=encoder.metadata())
+
+    def test_a_declared_value_of_another_type_names_its_column(self):
+        encoder = PerspectiveTransforms.columns(x=Column(int, lambda record: "many")).encoder(_Summarized)
+        with pytest.raises(TypeError, match="Column 'x' of _Summarized does not hold its declared type"):
+            encoder.encode([_Summarized()])
+
+    def test_a_batch_that_cannot_be_encoded_is_logged_and_passed_over(self, caplog):
+        broken = PerspectiveTransforms.columns(x=Column(int, lambda record: "many")).encoder(_Summarized)
+        good = PspArrowEncoder(_Summarized)
+        table = Server().new_local_client().table(good.empty_ipc())
+        groups = {"orders": [(broken, ["bad"]), (good, ["good"])]}
+        with caplog.at_level("ERROR"):
+            apply_batch({"orders": [_Summarized()]}, groups, {"good": table})
+        assert "Error encoding channel 'orders' for perspective tables ['bad']" in caplog.text
+        assert "Column 'x' of _Summarized does not hold its declared type" in caplog.text
+        assert table.size() == 1
+
+    def test_a_model_that_holds_itself(self, caplog):
+        class Tree(GatewayStruct):
+            name: str = ""
+            parent: "Tree | None" = None
+            children: "list[Tree]" = []
+
+        Tree.model_rebuild()
+        with caplog.at_level("WARNING"):
+            encoder = PspArrowEncoder(Tree)
+        assert encoder.schema.names == ["id", "timestamp", "name"]
+        assert "Tree.parent" in caplog.text and "Tree.children" in caplog.text
+        assert "children" not in psp_schema(Tree) and psp_module.psp_metadata(Tree) == {}
+        assert encoder.encode([Tree(name="a", children=[Tree(name="b")])]).column("name").to_pylist() == ["a"]
+
+    def test_a_docstring_that_looks_like_a_signature_is_kept(self):
+        class Order(GatewayStruct):
+            """Order(s) sent to the market."""
+
+        assert psp_module.psp_metadata(Order) == {"description": "Order(s) sent to the market."}
+
+    def test_a_builtin_type_has_no_description(self):
+        assert PerspectiveTransforms.batch(_BOOK_SCHEMA, _book_table).encoder(dict).metadata() == {}
+        assert PerspectiveTransforms.columns(v=Column(float, lambda value: value)).encoder(float).metadata() == {}
+
+    def test_columns_on_the_model_dump_path(self):
+        class Serialized(_Summarized):
+            @model_serializer(mode="wrap")
+            def _bump(self, handler):
+                out = handler(self)
+                out["x"] = out.get("x", 0) + 1
+                return out
+
+        encoder = _SUMMARY.encoder(Serialized)
+        assert encoder._attributes is None
+        row = encoder.encode([Serialized(x=2, parts=_two_parts())]).to_pylist()[0]
+        assert (row["x"], row["parts"]) == (3, "a RED 1 | b BLUE 2.5")
+
+    def test_a_dict_as_a_column_per_key(self):
+        class Keyed(GatewayStruct):
+            name: str
+            tags: dict[str, int] = {}
+
+        tags = pyarrow.struct([("x", pyarrow.int64()), ("y", pyarrow.int64())])
+        encoder = PerspectiveTransforms.columns(tags=tags).encoder(Keyed, {"id", "timestamp"})
+        table = Server().new_local_client().table(encoder.empty_ipc())
+        table.update(encoder.encode_ipc([Keyed(name="a", tags={"x": 1, "y": 2}), Keyed(name="b", tags={"x": 3, "z": 4}), Keyed(name="c")]))
+        assert table.view().to_records() == [
+            {"name": "a", "tags.x": 1, "tags.y": 2},
+            {"name": "b", "tags.x": 3, "tags.y": None},
+            {"name": "c", "tags.x": None, "tags.y": None},
+        ]
+
+    def test_a_column_needs_a_type_perspective_has(self):
+        with pytest.raises(TypeError, match="Column 'color' is declared as .*_Color.*pyarrow.DataType"):
+            PerspectiveTransforms.columns(color=_Color)
+
+    def test_columns_of_a_class_that_is_no_model(self):
+        encoder = _BOOK_COLUMNS.encoder(_Book)
+        assert encoder.schema.names == ["account", "total", "legs", "n"]
+        rows = encoder.encode([_Book("A", 1.5, [1.0, 2.0]), _Book(total=None), None]).to_pylist()
+        assert rows == [
+            {"account": "A", "total": 1.5, "legs": [1.0, 2.0], "n": 2},
+            {"account": None, "total": None, "legs": [], "n": 0},
+            {"account": None, "total": None, "legs": None, "n": None},
+        ]
+        assert encoder.metadata() == {"description": "A book of positions, of no base class."}
+        table = Server().new_local_client().table(encoder.empty_ipc(), index="account", list_flatten="stringify")
+        table.update(encoder.encode_ipc([_Book("A", 1.5, [1.0, 2.0])]))
+        assert table.view().to_records() == [{"account": "A", "total": 1.5, "legs": "[1.0,2.0]", "n": 2}]
+        assert _BOOK_COLUMNS.encoder(_Book, {"legs", "n"}).schema.names == ["account", "total"]
+
+    def test_columns_of_a_dict(self):
+        encoder = PerspectiveTransforms.columns(symbol=str, n=Column(int, lambda record: len(record))).encoder(dict)
+        assert encoder.encode([{"symbol": "A", "other": 1}, {}]).to_pylist() == [{"symbol": "A", "n": 2}, {"symbol": None, "n": 0}]
+
+    def test_a_value_of_another_type_names_its_column(self):
+        with pytest.raises(TypeError, match="Column 'total' of _Book does not hold its declared type: .*double"):
+            _BOOK_COLUMNS.encoder(_Book).encode([_Book("A", "much")])
+
+    def test_a_batch_function_builds_the_table(self):
+        transform = PerspectiveTransforms.batch(_BOOK_SCHEMA, _book_table)
+        encoder = transform.encoder(_Book)
+        assert encoder.encode([_Book("A", 1.5), _Book("B", 2.5)]).to_pylist() == [{"account": "A", "total": 1.5}, {"account": "B", "total": 2.5}]
+        assert "_book_table" in encoder.describe()
+        slim = transform.encoder(_Book, {"total"})
+        assert slim.schema.names == ["account"]
+        assert slim.encode([_Book("A", 1.5)]).to_pylist() == [{"account": "A"}]
+
+    @pytest.mark.parametrize(
+        ("schema", "build", "match"),
+        [
+            (
+                [("account", pyarrow.string())],
+                _book_table,
+                "Batch of _Book was built with the schema\naccount: string\ntotal: double\nand is declared",
+            ),
+            (
+                [("account", pyarrow.string()), ("total", pyarrow.string())],
+                _book_table,
+                "total: double\nand is declared with\naccount: string\ntotal: string",
+            ),
+            (_BOOK_SCHEMA, lambda books: _book_table(books).to_batches()[0], "was built as RecordBatch, and has to be a pyarrow.Table"),
+        ],
+    )
+    def test_a_batch_of_another_schema_is_refused(self, schema, build, match):
+        encoder = PerspectiveTransforms.batch(pyarrow.schema(schema), build).encoder(_Book)
+        with pytest.raises(TypeError, match=match):
+            encoder.encode([_Book("A", 1.5)])
+
+    def test_a_batch_function_can_leave_out_an_excluded_column(self):
+        slim = PerspectiveTransforms.batch(_BOOK_SCHEMA, lambda books: _book_table(books).drop_columns(["total"])).encoder(_Book, {"total"})
+        assert slim.encode([_Book("A", 1.5)]).to_pylist() == [{"account": "A"}]
+
+    def test_stringify_lists(self):
+        encoder = PerspectiveTransforms.stringify_lists().encoder(_Tagged)
+        assert (encoder.schema.field("tags").type, encoder.schema.field("colors").type) == (pyarrow.string(), pyarrow.string())
+        rows = self._both(encoder, [_Tagged(), _Tagged(tags=["a", "b"], colors=[_Color.RED, _Color.BLUE]), _Tagged(tags=[])])
+        assert [(row["tags"], row["colors"]) for row in rows] == [(None, "[]"), ("[a,b]", "[RED,BLUE]"), ("[]", "[]")]
+        assert encoder.schema.field("parts").type == PspArrowEncoder(_Tagged).schema.field("parts").type
+        mixed = type(
+            "Mixed", (GatewayStruct,), {"__annotations__": {"words": list[str | None], "either": list[str | _Color]}, "words": [], "either": []}
+        )
+        joined = PerspectiveTransforms.stringify_lists().encoder(mixed, {"id", "timestamp"})
+        # A null among the elements is written as one, and text and enums together are joined as the rest are.
+        assert joined.encode([mixed(words=["a", None], either=["x", _Color.RED])]).to_pylist() == [{"words": "[a,null]", "either": "[x,RED]"}]
+        bare = PerspectiveTransforms.stringify_lists(separator="|", front="", end="").encoder(_Tagged, {"colors"})
+        assert "colors" not in bare.schema.names
+        assert bare.encode([_Tagged(tags=["a", "b"])]).to_pylist()[0]["tags"] == "a|b"
+
+    def test_stringify_lists_needs_fields_to_read(self):
+        with pytest.raises(TypeError, match="stringify_lists reads the list fields of a record type, and .*_Book.* has none to read"):
+            PerspectiveTransforms.stringify_lists().encoder(_Book)
+
+    def test_the_module_takes_a_channels_transform(self):
+        module = MountPerspectiveTables(
+            tables={
+                "summarized": TableConfig(index="id"),
+                "stateful": TableConfig(limit=10),
+                "books": TableConfig(index="account", list_flatten="stringify"),
+                "book_list": TableConfig(limit=10),
+                "slim_books": TableConfig(channel="books", limit=10, excluded_columns={"legs"}),
+            }
+        )
+        h = GatewayTestHarness(test_channels=[_TransformedChannels.summarized])
+        h.send(_TransformedChannels.summarized, _Summarized(parts=_two_parts()))
+        csp.run(Gateway(modules=[h, module], channels=_TransformedChannels()).graph, starttime=datetime(2023, 1, 1), endtime=timedelta(1))
+
+        schemas = {name: table.schema() for name, table in module._table_insts.items()}
+        assert schemas["summarized"]["parts"] == schemas["stateful"]["parts"] == "string"
+        assert schemas["books"] == {"account": "string", "total": "float", "legs": "string", "n": "integer"}
+        assert schemas["book_list"] == {"account": "string", "total": "float"}
+        assert schemas["slim_books"] == {"account": "string", "total": "float", "n": "integer"}
+        assert module._table_insts["books"].metadata() == {"description": "A book of positions, of no base class."}
+        assert _TransformedChannels.markers("stateful", State) and _TransformedChannels.markers("books", State) == []
+        assert _TransformedChannels.markers("books", PerspectiveTransform) == [_BOOK_COLUMNS]
+        assert [type(marker) for marker in _TransformedChannels.markers("stateful", (State, Stage))] == [State, Stage]
+        assert _TransformedChannels.markers("not_a_channel", State) == []
+
+        apply_batch({"books": [_Book("A", 1.5, [1.0])]}, module._channel_groups, module._table_insts)
+        assert module._table_insts["books"].view().to_records() == [{"account": "A", "total": 1.5, "legs": "[1.0]", "n": 1}]
+        assert module._table_insts["slim_books"].view().to_records() == [{"account": "A", "total": 1.5, "n": 1}]
+
+    @pytest.mark.parametrize(
+        ("channel", "error", "match"),
+        [
+            (
+                "undeclared",
+                TypeError,
+                "Channel 'undeclared' cannot be shown in Perspective: .*_Book.* is not a pydantic model.*PerspectiveTransforms.columns",
+            ),
+            ("twice", ValueError, "Channel 'twice' declares 2 Perspective transforms"),
+        ],
+    )
+    def test_the_module_refuses_a_channel_it_cannot_show(self, channel, error, match):
+        module = MountPerspectiveTables(channel_selection=ChannelSelection(include=[channel]))
+        gateway = Gateway(modules=[module], channels=_RefusedChannels())
+        with pytest.raises(error, match=match):
+            csp.run(gateway.graph, starttime=datetime(2023, 1, 1), endtime=timedelta(1))
+
+    def test_markers_inside_the_time_series_are_refused_in_text_annotations(self):
+        namespace = {"__annotations__": {"channel": "ts[Annotated[_Summarized, _SUMMARY]]", "later": "ts[NotDefinedYet]"}, "__module__": __name__}
+        with pytest.raises(TypeError, match=r"Inner.channel is declared with Annotated inside ts\[\.\.\.\]"):
+            type("Inner", (GatewayChannels,), {**namespace, "channel": None})
+
+    @pytest.mark.parametrize(
+        "annotation",
+        [
+            ts[Annotated[_Summarized, _SUMMARY]],
+            ts[Annotated[_Summarized, State(keyby="id")]],
+            ts[Annotated[_Summarized, Stage()]],
+            ts[list[Annotated[_Summarized, _SUMMARY]]],
+            dict[str, ts[Annotated[_Summarized, _SUMMARY]]],
+            Annotated[ts[Annotated[_Summarized, _SUMMARY]], State(keyby="id")],
+        ],
+    )
+    def test_markers_inside_the_time_series_are_refused(self, annotation):
+        with pytest.raises(TypeError, match=r"Inner.channel is declared with Annotated inside ts\[\.\.\.\].*Annotated\[ts\[\.\.\.\], "):
+            type("Inner", (GatewayChannels,), {"__annotations__": {"channel": annotation}, "channel": None})
 
 
 class _Quote(GatewayStruct):
@@ -1393,7 +1622,7 @@ class _QuotedDumped(_Quoted):
 class TestPartialUpdates:
     @staticmethod
     def _encoder(struct):
-        encoder = struct.psp_arrow_encoder({"timestamp"})
+        encoder = PspArrowEncoder(struct, {"timestamp"})
         assert (encoder._attributes is None) == (struct is _QuotedDumped)
         return encoder
 
@@ -1452,7 +1681,7 @@ class TestPartialUpdateTables:
     def test_add_table_notes_the_tables_to_update_partially(self, null_unset_fields):
         module = _ModuleStub()
         module.null_unset_fields = null_unset_fields
-        encoder = _Quoted.psp_arrow_encoder()
+        encoder = PspArrowEncoder(_Quoted)
         MountPerspectiveTables.add_table(module, "indexed", encoder, index="id")
         MountPerspectiveTables.add_table(module, "appended", encoder, limit=5)
         assert module._partial_tables == (set() if null_unset_fields else {"indexed"})
@@ -1461,14 +1690,14 @@ class TestPartialUpdateTables:
         assert module._partial_tables == set()
 
     def test_a_table_that_appends_gets_every_column(self):
-        encoder = _Quoted.psp_arrow_encoder()
+        encoder = PspArrowEncoder(_Quoted)
         table = Server().new_local_client().table(encoder.empty_ipc(), limit=10)
         batch = [_Quoted.model_validate({"id": "a", "symbol": "X"}), _Quoted.model_validate({"id": "a", "price": 10.0})]
         apply_batch({"channel": batch}, {"channel": [(encoder, ["t"])]}, {"t": table})
         assert [(row["symbol"], row["price"]) for row in table.view().to_records()] == [("X", None), (None, 10.0)]
 
     def test_a_table_that_appends_shares_the_update_of_an_indexed_one(self):
-        encoder = _Quoted.psp_arrow_encoder()
+        encoder = PspArrowEncoder(_Quoted)
         client = Server().new_local_client()
         tables = {"indexed": client.table(encoder.empty_ipc(), index="id"), "appended": client.table(encoder.empty_ipc(), limit=10)}
         batches = [[_Quoted(id="a", symbol="X", price=10.0, quote=None)], [_Quoted.model_validate({"id": "a", "symbol": "Y"})]]
@@ -1528,8 +1757,8 @@ class _JsonSerialized(GatewayStruct):
 
 class TestEncodeOncePerChannel:
     def test_tables_sharing_an_encoder_are_grouped(self):
-        shared = MyTestOptionalSubStruct.psp_arrow_encoder()
-        other = MyTestOptionalSubStruct.psp_arrow_encoder({"sub_a"})
+        shared = PspArrowEncoder(MyTestOptionalSubStruct)
+        other = PspArrowEncoder(MyTestOptionalSubStruct, {"sub_a"})
         module = MountPerspectiveTables()
         module._feed("channel", "a", shared)
         module._feed("channel", "b", shared)
@@ -1540,8 +1769,8 @@ class TestEncodeOncePerChannel:
     def test_each_encoder_encodes_a_batch_once(self, monkeypatch):
         from csp_gateway.server.modules.web.perspective import apply_batch
 
-        shared = MyTestOptionalSubStruct.psp_arrow_encoder()
-        other = MyTestOptionalSubStruct.psp_arrow_encoder({"sub_a"})
+        shared = PspArrowEncoder(MyTestOptionalSubStruct)
+        other = PspArrowEncoder(MyTestOptionalSubStruct, {"sub_a"})
         calls = []
         for encoder in (shared, other):
             original = encoder.encode_ipc
@@ -1559,7 +1788,7 @@ class TestEncodeOncePerChannel:
         assert "sub_a" not in tables["c"].columns()
 
     def test_a_table_whose_update_fails_does_not_stop_the_others(self, caplog):
-        encoder = MyTestOptionalSubStruct.psp_arrow_encoder()
+        encoder = PspArrowEncoder(MyTestOptionalSubStruct)
         client = Server().new_local_client()
         tables = {name: client.table(encoder.empty_ipc(), name=name) for name in ("a", "b", "c")}
         # Perspective refuses an update to a table that has been deleted.
@@ -1610,30 +1839,6 @@ class _OddFields(GatewayStruct):
     pair: tuple[int, ...] = ()
 
 
-class _TypedOverride(GatewayStruct):
-    v: dict = {}
-
-    ARROW: ClassVar[pyarrow.DataType] = pyarrow.struct(
-        [
-            ("flag", pyarrow.bool_()),
-            ("n", pyarrow.int64()),
-            ("f", pyarrow.float64()),
-            ("t", pyarrow.timestamp("us", tz="UTC")),
-            ("d", pyarrow.date32()),
-            ("s", pyarrow.string()),
-            ("ns", pyarrow.list_(pyarrow.int64())),
-        ]
-    )
-
-    @classmethod
-    def psp_field_overrides(cls, excluded_columns=None):
-        return {"v": PspField(cls.ARROW)}
-
-
-class _HoldsOptionalRaw(GatewayStruct):
-    one: _RawSummarized | None = None
-
-
 class _HoldsOptionalLeaf(GatewayStruct):
     x: int = 0
     leaf: _Leaf | None = None
@@ -1667,45 +1872,65 @@ class TestEncoderEdgeCases:
         return fast
 
     def test_fields_without_a_column_type_are_dropped(self):
-        schema = _OddFields.psp_schema()
+        schema = psp_schema(_OddFields)
         assert not {"choice", "either", "grid"} & set(schema)
         assert schema["weights"] is str and schema["bare"] is str and schema["pair"] is int
-        encoder = _OddFields.psp_arrow_encoder()
+        encoder = PspArrowEncoder(_OddFields)
         assert encoder.schema.field("weights").type == pyarrow.map_(pyarrow.string(), pyarrow.int64())
         assert encoder.schema.field("bare").type == pyarrow.list_(pyarrow.string())
         rows = self._both(encoder, [_OddFields(weights={"a": 1}, bare=["x"], pair=(1, 2)), _OddFields()])
         assert (rows[0]["weights"], rows[0]["bare"], rows[0]["pair"]) == ([("a", 1)], ["x"], [1, 2])
         assert (rows[1]["weights"], rows[1]["bare"], rows[1]["pair"]) == (None, [], [])
 
+    def test_lists_of_optional_and_mixed_elements(self):
+        class Lists(GatewayStruct):
+            words: list[str | None] = []
+            maybe: list[str | None] | None = None
+            mixed: list[str | _Color] = []
+            leaves: list[_Leaf | None] = []
+            frozen: frozenset[str] = frozenset()
+            either: list[int | str] = []
+
+        encoder = PspArrowEncoder(Lists, {"id": True, "timestamp": True, "leaves": {"id", "timestamp", "when"}})
+        # A list of a union that is not text and enums has no column, as a field of one has none.
+        assert encoder.schema.names == ["words", "maybe", "mixed", "leaves", "frozen"]
+        records = [
+            Lists(words=["a", None], maybe=[None, "b"], mixed=["x", _Color.RED], leaves=[_Leaf(n=1), None], frozen=frozenset({"f"})),
+            Lists(),
+        ]
+        rows = self._both(encoder, records)
+        assert rows[0] == {"words": ["a", None], "maybe": [None, "b"], "mixed": ["x", "RED"], "leaves": [{"n": 1}, None], "frozen": ["f"]}
+        assert rows[1] == {"words": [], "maybe": None, "mixed": [], "leaves": [], "frozen": []}
+
+    def test_optional_lists_keep_the_column_of_their_element(self):
+        class Required(GatewayStruct):
+            legs: list[dict[str, int]]
+            tags: list[Literal["x", "y"]] | None = None
+            frozen: frozenset[str] | None = None
+            pair: tuple[int, ...] | None = None
+
+        encoder = PspArrowEncoder(Required, {"id", "timestamp"})
+        assert encoder.schema.names == ["legs", "tags", "frozen", "pair"]
+        rows = self._both(encoder, [Required(legs=[{"k": 1}], tags=["x"], frozen=frozenset({"f"}), pair=(1, 2)), Required()])
+        assert rows == [
+            {"legs": ['{"k":1}'], "tags": ["x"], "frozen": ["f"], "pair": [1, 2]},
+            {"legs": None, "tags": None, "frozen": None, "pair": None},
+        ]
+
+    def test_a_none_among_the_records_is_a_row_of_nulls_on_both_paths(self):
+        for cls, record in ((_Leaf, _Leaf(n=1)), (_ModelSerialized, _ModelSerialized(x=1))):
+            encoder = PspArrowEncoder(cls, {"id", "timestamp", "when"})
+            records = [None, record, None]
+            assert (encoder._attributes is None) is (cls is _ModelSerialized)
+            rows = encoder.encode(records).to_pylist()
+            assert rows[0] == rows[2] == dict.fromkeys(encoder.schema.names) and rows[1] != rows[0]
+            assert encoder._encode_dumped(records).to_pylist() == rows
+            # A partial batch takes the fields set by the first record there is.
+            assert encoder.encode(records, partial=True).num_rows == 3
+
     def test_list_element_type_defaults_to_text(self):
         assert psp_module._list_element_type(_OddFields, "bare") is str
         assert psp_module._list_element_type(_OddFields, "not_a_field") is str
-
-    def test_override_schema_follows_its_arrow_type(self):
-        schema = _TypedOverride.psp_schema()
-        assert {key: value for key, value in schema.items() if key.startswith("v.")} == {
-            "v.flag": bool,
-            "v.n": int,
-            "v.f": float,
-            "v.t": datetime,
-            "v.d": date,
-            "v.s": str,
-            "v.ns": int,
-        }
-        encoder = _TypedOverride.psp_arrow_encoder()
-        assert encoder._attributes is not None
-        rows = self._both(encoder, [_TypedOverride(v={"flag": True, "n": 1, "d": date(2026, 1, 2), "ns": [1, 2]}), _TypedOverride()])
-        assert rows[0]["v"] == {"flag": True, "n": 1, "f": None, "t": None, "d": date(2026, 1, 2), "s": None, "ns": [1, 2]}
-        table = _table(_TypedOverride, [_TypedOverride(v={"flag": True, "n": 1})], list_flatten="stringify")
-        assert {key: value for key, value in table.schema().items() if key.startswith("v.")} == {
-            "v.flag": "boolean",
-            "v.n": "integer",
-            "v.f": "float",
-            "v.t": "datetime",
-            "v.d": "date",
-            "v.s": "string",
-            "v.ns": "string",
-        }
 
     def test_enum_values_that_are_not_members_become_names_or_text(self, caplog):
         name = psp_module._enum_name(_CspColor)
@@ -1721,13 +1946,8 @@ class TestEncoderEdgeCases:
         assert psp_module._list_fixer(str)((1, None)) == ["1", None]
         assert psp_module._struct_fixer({"x": str})(None) is None
 
-    def test_raw_override_in_a_missing_struct(self):
-        rows = self._both(_HoldsOptionalRaw.psp_arrow_encoder(), [_HoldsOptionalRaw(), _HoldsOptionalRaw(one=_RawSummarized(parts=_two_parts()))])
-        assert rows[0]["one"] is None
-        assert rows[1]["one"]["parts"] == "a RED 1 | b BLUE 2.5"
-
     def test_struct_with_every_column_excluded(self):
-        encoder = _HoldsOptionalLeaf.psp_arrow_encoder({"leaf": {"id", "timestamp", "n", "when"}})
+        encoder = PspArrowEncoder(_HoldsOptionalLeaf, {"leaf": {"id", "timestamp", "n", "when"}})
         assert encoder.schema.field("leaf").type == pyarrow.struct([])
         assert encoder._attributes is not None
         rows = self._both(encoder, [_HoldsOptionalLeaf(x=1, leaf=_Leaf(n=1)), _HoldsOptionalLeaf(x=2)])
@@ -1766,14 +1986,6 @@ class _Undescribed(GatewayStruct):
     x: int
 
 
-class _OwnMetadata(GatewayStruct):
-    x: int
-
-    @classmethod
-    def psp_metadata(cls, excluded_columns=None):
-        return {"description": "Mine.", "columns": {"x": {"description": "The x."}}}
-
-
 class _PlainDescribed(BaseModel):
     """A plain model."""
 
@@ -1794,15 +2006,17 @@ class TestTableMetadata:
     }
 
     def test_a_struct_type_is_described_by_its_docstring_and_fields(self):
-        assert _Described.psp_metadata() == {"description": "One row per order.\n\nUpdated as fills arrive.", "columns": self.COLUMNS}
+        assert psp_module.psp_metadata(_Described) == {"description": "One row per order.\n\nUpdated as fills arrive.", "columns": self.COLUMNS}
         assert psp_module.psp_metadata(_PlainDescribed) == {"description": "A plain model.", "columns": {"n": {"description": "A count."}}}
 
     def test_a_struct_type_that_says_nothing_has_no_metadata(self):
-        assert _Undescribed.psp_metadata() == {}
+        assert psp_module.psp_metadata(_Undescribed) == {}
 
     @pytest.mark.parametrize(("excluded", "dropped"), [({"price"}, {"price"}), ({"venue": {"name"}}, {"venue.name"}), ({"venues"}, {"venues.name"})])
     def test_excluded_columns_are_not_described(self, excluded, dropped):
-        assert _Described.psp_metadata(excluded)["columns"] == {name: column for name, column in self.COLUMNS.items() if name not in dropped}
+        assert psp_module.psp_metadata(_Described, excluded)["columns"] == {
+            name: column for name, column in self.COLUMNS.items() if name not in dropped
+        }
 
     def _table(self, encoder, metadata, **options):
         module = _ModuleStub()
@@ -1810,20 +2024,28 @@ class TestTableMetadata:
         return module._table_insts["t"]
 
     def test_the_table_has_the_metadata(self):
-        table = self._table(_Described.psp_arrow_encoder(), _Described.psp_metadata())
-        assert table.metadata() == _Described.psp_metadata()
-        assert self._table(_Described.psp_arrow_encoder(), None).metadata() == {}
+        table = self._table(PspArrowEncoder(_Described), psp_module.psp_metadata(_Described))
+        assert table.metadata() == psp_module.psp_metadata(_Described)
+        assert self._table(PspArrowEncoder(_Described), None).metadata() == {}
         assert self._table({"a": "integer"}, {"description": "Plain."}).metadata() == {"description": "Plain."}
 
-    def test_perspective_refuses_a_description_of_a_column_the_table_does_not_have(self):
+    def test_a_description_of_a_column_the_table_does_not_have_is_left_out(self):
+        metadata = psp_module.psp_metadata(_Described)
         with pytest.raises(PerspectiveError, match='has no column "price"'):
-            self._table(_Described.psp_arrow_encoder({"price"}), _Described.psp_metadata())
+            Server().new_local_client().table(PspArrowEncoder(_Described, {"price"}).empty_ipc(), metadata=metadata)
+        table = self._table(PspArrowEncoder(_Described, {"price"}), metadata)
+        assert table.metadata() == psp_module.psp_metadata(_Described, {"price"})
+        # A list of structs is one text column when stringified, with no columns inside it to describe.
+        stringified = self._table(PspArrowEncoder(_Described), metadata, list_flatten="stringify")
+        assert "venues.name" not in stringified.metadata()["columns"] and "venue.name" in stringified.metadata()["columns"]
+        assert stringified.get_client().get_hosted_table_names() == ["t"]
 
-    def test_a_struct_type_can_describe_itself(self):
-        metadata = MountPerspectiveTables._table_metadata(_DescribedChannels(), "fills", _OwnMetadata, None)
-        assert metadata == {"description": "Mine.", "columns": {"x": {"description": "The x."}}}
-        assert self._table(_OwnMetadata.psp_arrow_encoder(), metadata).metadata() == metadata
-        assert MountPerspectiveTables._table_metadata(_DescribedChannels(), "fills", _PlainDescribed, None) == psp_module.psp_metadata(
+    def test_a_declared_column_can_be_described(self):
+        transform = PerspectiveTransforms.columns(size=Column(str, lambda record: f"{record.size:,}", description="Shares, formatted."))
+        metadata = MountPerspectiveTables._table_metadata(_DescribedChannels(), "fills", transform.encoder(_Described))
+        assert metadata["columns"] == {**self.COLUMNS, "size": {"description": "Shares, formatted."}}
+        assert self._table(transform.encoder(_Described), metadata).metadata() == metadata
+        assert MountPerspectiveTables._table_metadata(_DescribedChannels(), "fills", PspArrowEncoder(_PlainDescribed)) == psp_module.psp_metadata(
             _PlainDescribed
         )
 
@@ -1845,8 +2067,8 @@ class TestTableMetadata:
 
         metadata = {name: table.metadata() for name, table in module._table_insts.items()}
         assert metadata["orders"] == {"description": "Orders sent to the market.", "columns": self.COLUMNS}
-        assert metadata["fills"] == metadata["last_fill"] == _Described.psp_metadata({"price"})
-        assert metadata["fills_by_venue"] == _Described.psp_metadata({"symbol"})
+        assert metadata["fills"] == metadata["last_fill"] == psp_module.psp_metadata(_Described, {"price"})
+        assert metadata["fills_by_venue"] == psp_module.psp_metadata(_Described, {"symbol"})
         assert metadata["by_symbol"] == {"columns": self.COLUMNS}
 
 
@@ -1863,7 +2085,7 @@ class TestTableLog:
     def test_an_encoder_says_which_path_its_records_take(self, cls, described):
         if psp_module._psp_native is None:
             described = described.replace("2 of 3", "0 of 3")
-        assert described in cls.psp_arrow_encoder().describe()
+        assert described in PspArrowEncoder(cls).describe()
 
     def test_the_module_logs_each_table(self, caplog):
         module = MountPerspectiveTables(
@@ -1879,7 +2101,7 @@ class TestTableLog:
             csp.run(Gateway(modules=[h, module], channels=_DescribedChannels()).graph, starttime=datetime(2023, 1, 1), endtime=timedelta(1))
 
         logged = {message.split(":")[0]: message for message in caplog.messages if message.startswith("Perspective table")}
-        path = _Described.psp_arrow_encoder().describe().split(" (")[0]
+        path = PspArrowEncoder(_Described).describe().split(" (")[0]
         assert (
             f"from channel 'orders': client-server architecture; _Described on the {path}"
             in logged["Perspective table 'orders' from channel 'orders'"]
@@ -1900,7 +2122,7 @@ class TestModuleEdgeCases:
     def test_dict_basket_channel_without_keys_has_no_row_type(self):
         channels = SimpleNamespace(get_channel=lambda *args: {})
         with pytest.raises(ValueError, match="No keys defined for dict basket channel empty_basket"):
-            MountPerspectiveTables._row_type(channels, "empty_basket")
+            MountPerspectiveTables()._source(channels, "empty_basket")
 
     def test_additional_table_with_its_own_exclusions(self):
         from csp_gateway.server.modules.web.perspective import AdditionalTableConfig
@@ -1923,101 +2145,6 @@ class TestModuleEdgeCases:
         assert "sub.x" in full.columns()
         assert not [column for column in slim.columns() if column.startswith("sub")]
         assert full.size() == slim.size() == 1
-
-
-class _DropsColumn(GatewayStruct):
-    keep: int = 0
-    drop: list[int] = []
-
-    @classmethod
-    def psp_schema(cls, excluded_columns=None):
-        schema = super().psp_schema(excluded_columns)
-        schema.pop("drop", None)
-        return schema
-
-
-class _HoldsDropsColumn(GatewayStruct):
-    inner: _DropsColumn
-
-
-class _SameSchema(GatewayStruct):
-    x: int = 0
-    leaf: _Leaf | None = None
-
-    @classmethod
-    def psp_schema(cls, excluded_columns=None):
-        return dict(super().psp_schema(excluded_columns))
-
-
-class _TypedParams(GatewayStruct):
-    """A dict shown as typed columns, with a `psp_schema` that says the same as its override."""
-
-    params: dict = {}
-
-    @classmethod
-    def psp_field_overrides(cls, excluded_columns=None):
-        return {"params": PspField(pyarrow.struct([("limit", pyarrow.float64()), ("venue", pyarrow.string())]), convert=dict, raw=True)}
-
-    @classmethod
-    def psp_schema(cls, excluded_columns=None):
-        schema = super().psp_schema(excluded_columns)
-        assert {"params.limit": float, "params.venue": str}.items() <= schema.items()
-        return schema
-
-
-class _Pivoted(GatewayStruct):
-    """A dict of scalars shown as a column per key, which the struct type has to name."""
-
-    name: str
-    tags: dict[str, int] = {}
-
-    @classmethod
-    def psp_schema(cls, excluded_columns=None):
-        schema = super().psp_schema(excluded_columns)
-        del schema["tags"]
-        return {**schema, "tags.x": int, "tags.y": int}
-
-
-class TestSchemaOverrides:
-    """A table is created from its struct type's `psp_schema` where the struct type overrides it."""
-
-    def test_a_table_is_created_from_an_overridden_psp_schema(self):
-        assert _DropsColumn.psp_arrow_encoder().table_schema() == {"id": str, "timestamp": datetime, "keep": int}
-        assert sorted(_table(_DropsColumn, []).columns()) == ["id", "keep", "timestamp"]
-        (row,) = _records(_DropsColumn, [_DropsColumn(keep=1, drop=[2])])
-        assert (row["keep"], "drop" in row) == (1, False)
-
-    def test_a_table_is_created_from_the_arrow_schema_otherwise(self):
-        encoder = _Leaf.psp_arrow_encoder()
-        assert encoder.table_schema() == encoder.empty_ipc()
-        # The override of a struct type held in a field is not its holder's.
-        assert "inner.drop" in _table(_HoldsDropsColumn, []).columns()
-
-    def test_a_psp_schema_names_the_keys_of_a_pivoted_map(self):
-        records = [_Pivoted(name="a", tags={"x": 1, "y": 2}), _Pivoted(name="b", tags={"x": 3, "z": 4}), _Pivoted(name="c")]
-        rows = _records_with(_Pivoted, records, excluded={"id", "timestamp"}, map_flatten="pivot")
-        assert rows == [
-            {"name": "a", "tags.x": 1, "tags.y": 2},
-            {"name": "b", "tags.x": 3, "tags.y": None},
-            {"name": "c", "tags.x": None, "tags.y": None},
-        ]
-        # From the empty Arrow schema there is no key to make a column of.
-        empty = Server().new_local_client().table(_Pivoted.psp_arrow_encoder().empty_ipc(), map_flatten="pivot")
-        assert sorted(empty.columns()) == ["id", "name", "timestamp"]
-
-    def test_excluding_the_column_agrees_with_the_schema(self):
-        encoder = PspArrowEncoder(_DropsColumn, {"drop"})
-        assert encoder.schema.names == ["id", "timestamp", "keep"]
-
-    @pytest.mark.parametrize("cls", [_SameSchema, _TypedParams])
-    def test_a_psp_schema_the_encoder_gives_is_accepted(self, cls):
-        encoder = cls.psp_arrow_encoder()
-        assert set(cls.psp_schema()) == set(psp_schema(cls))
-        assert encoder._attributes is not None
-
-    def test_a_dict_shown_as_typed_columns(self):
-        (row,) = _TypedParams.psp_arrow_encoder().encode([_TypedParams(params={"limit": 1.5, "venue": "XNAS", "other": 1})]).to_pylist()
-        assert row["params"] == {"limit": 1.5, "venue": "XNAS"}
 
 
 class _Scalars(GatewayStruct):
@@ -2071,19 +2198,70 @@ class TestNativeColumns:
 
     @pytest.mark.parametrize("cls,records", [(_Scalars, _scalar_records), (_Wide, _wide_records)])
     def test_native_columns_match_pyarrow(self, cls, records, monkeypatch):
-        native = cls.psp_arrow_encoder()
+        native = PspArrowEncoder(cls)
         monkeypatch.setattr(psp_module, "_psp_native", None)
-        pure = cls.psp_arrow_encoder()
+        pure = PspArrowEncoder(cls)
         assert {column[0] for column in native._attributes._native} >= {"id", "timestamp", "i", "f", "s", "flag", "color", "csp_color"}
         assert pure._attributes._native == ()
         items = records()
         assert native.encode(items).equals(pure.encode(items))
         assert native.encode(items).to_pylist() == native._encode_dumped(items).to_pylist()
 
+    @pytest.mark.parametrize("cls,records", [(_Scalars, _scalar_records), (_Wide, _wide_records)])
+    def test_an_offset_is_kept_where_pyarrow_is_told_to_ignore_it(self, cls, records, monkeypatch):
+        """Libraries set PYARROW_IGNORE_TIMEZONE for the whole process as they are imported, as pandera does."""
+        native = PspArrowEncoder(cls)
+        items = records()
+        expected = native.encode(items)
+        monkeypatch.setenv("PYARROW_IGNORE_TIMEZONE", "1")
+        monkeypatch.setattr(psp_module, "_psp_native", None)
+        pure = PspArrowEncoder(cls)
+        assert pure.encode(items).equals(expected)
+        assert pure._encode_dumped(items).to_pylist() == expected.to_pylist()
+        when = datetime(2026, 11, 16, tzinfo=timezone(timedelta(hours=-8)))
+        assert PspArrowEncoder(_Leaf, {"id", "timestamp"}).encode([_Leaf(when=when)]).column("when").to_pylist() == [
+            datetime(2026, 11, 16, 8, tzinfo=UTC)
+        ]
+
+    def test_an_offset_is_kept_in_what_holds_a_datetime(self, monkeypatch):
+        class Held(GatewayStruct):
+            name: str = ""
+            by_key: dict[str, datetime] = {}
+
+            @model_serializer(mode="wrap")
+            def _as_is(self, handler):
+                return handler(self)
+
+        class Plain(GatewayStruct):
+            name: str = ""
+            by_key: dict[str, datetime] = {}
+
+        west = datetime(2026, 6, 1, 12, tzinfo=timezone(timedelta(hours=-8)))
+        moment = datetime(2026, 6, 1, 20, tzinfo=UTC)
+        stamp = pyarrow.timestamp("us", tz="UTC")
+        declared = PerspectiveTransforms.columns(
+            at=Column(datetime, lambda record: west),
+            many=Column(pyarrow.list_(stamp), lambda record: [west]),
+            inside=Column(pyarrow.struct([("t", stamp)]), lambda record: {"t": west}),
+        )
+        monkeypatch.setenv("PYARROW_IGNORE_TIMEZONE", "1")
+        monkeypatch.setattr(psp_module, "_psp_native", None)
+        for cls in (Plain, Held):
+            encoder = declared.encoder(cls, {"id", "timestamp"})
+            assert (encoder._attributes is None) is (cls is Held)
+            (row,) = encoder.encode([cls(name="a", by_key={"k": west})]).to_pylist()
+            assert row == {"name": "a", "by_key": [("k", moment)], "at": moment, "many": [moment], "inside": {"t": moment}}
+
+    def test_a_datetime_at_the_edge_of_its_range_is_still_encoded(self, monkeypatch):
+        monkeypatch.setattr(psp_module, "_psp_native", None)
+        edge = datetime.max.replace(tzinfo=timezone(timedelta(hours=-1)))
+        encoder = PspArrowEncoder(_Leaf, {"id", "timestamp", "n"})
+        assert encoder.encode([_Leaf(when=datetime(2026, 1, 1)), _Leaf(when=edge)]).num_rows == 2
+
     def test_a_value_set_but_not_in_the_fields_set_is_null(self):
         record = _Scalars(f=1.5, s="a")
         record.__pydantic_fields_set__.discard("f")
-        encoder = _Scalars.psp_arrow_encoder()
+        encoder = PspArrowEncoder(_Scalars)
         (row,) = encoder.encode([record]).to_pylist()
         assert (row["f"], row["s"]) == (None, "a")
         assert [row] == encoder._encode_dumped([record]).to_pylist()
@@ -2108,30 +2286,30 @@ class TestNativeColumns:
     )
     def test_values_not_of_the_column_type_are_left_to_pyarrow(self, field, value, monkeypatch):
         records = [_Scalars(f=1.5, i=1, s="a"), _Scalars.model_construct(**{field: value})]
-        native = _Scalars.psp_arrow_encoder()
+        native = PspArrowEncoder(_Scalars)
         monkeypatch.setattr(psp_module, "_psp_native", None)
-        pure = _Scalars.psp_arrow_encoder()
+        pure = PspArrowEncoder(_Scalars)
         assert self._outcome(native, records) == self._outcome(pure, records)
 
 
 class TestChunkedBatches:
     def test_a_large_batch_is_encoded_in_chunks(self, monkeypatch):
         monkeypatch.setattr(psp_module, "_ENCODE_CHUNK", 2)
-        encoder = _Scalars.psp_arrow_encoder()
+        encoder = PspArrowEncoder(_Scalars)
         records = _scalar_records() + _scalar_records()[:1]
         table = encoder.encode(records)
         assert table.num_rows == 5
         assert {column.num_chunks for column in table.columns} == {3}
         assert table.to_pylist() == encoder._encode_dumped(records).to_pylist()
         # Lists explode into rows, which the count below is to be free of.
-        flat = _Scalars.psp_arrow_encoder({"leaves"})
+        flat = PspArrowEncoder(_Scalars, {"leaves"})
         perspective_table = Server().new_local_client().table(flat.empty_ipc())
         perspective_table.update(flat.encode_ipc(records))
         assert perspective_table.size() == 5
 
     def test_a_partial_batch_drops_the_same_columns_from_every_chunk(self, monkeypatch):
         monkeypatch.setattr(psp_module, "_ENCODE_CHUNK", 1)
-        encoder = _Scalars.psp_arrow_encoder({"timestamp"})
+        encoder = PspArrowEncoder(_Scalars, {"timestamp"})
         records = [_Scalars(id="a", f=1.0), _Scalars(id="b", f=2.0, s="dropped")]
         table = encoder.encode(records, partial=True)
         assert table.column_names == ["id", "f", "leaf", "leaves"]

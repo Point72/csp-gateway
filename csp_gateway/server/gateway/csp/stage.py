@@ -142,14 +142,24 @@ class Staging(GatewayStruct):
     #: staged without a principal
     submitters: list = []
 
-    def add(self, struct, principal: str = "") -> None:
+    def add(self, struct, principal: str = "", id_field: str | None = None) -> None:
+        """Add a struct. With `id_field`, it takes the place of an item that has its id, as the latest record of that id."""
+        if id_field is not None:
+            id = getattr(struct, id_field)
+            for i, item in enumerate(self.items):
+                if getattr(item, id_field) == id:
+                    self.items[i] = struct
+                    if i < len(self.submitters):
+                        self.submitters[i] = principal
+                    return
         self.items.append(struct)
         self.submitters.append(principal)
 
-    def remove(self, struct) -> bool:
-        """Remove a struct by id. Returns True if found and removed."""
+    def remove(self, struct, id_field: str = "id") -> bool:
+        """Remove a struct by id, which is its `id_field` attribute. Returns True if found and removed."""
+        id = getattr(struct, id_field, None)
         for i, item in enumerate(self.items):
-            if item.id == struct.id:
+            if getattr(item, id_field, None) == id:
                 self.items.pop(i)
                 if i < len(self.submitters):
                     self.submitters.pop(i)
@@ -230,6 +240,11 @@ class _StageManager:
         self._areas: dict[str, Staging] = {}
         self._on_event = on_event
         self._listeners: list[Callable[[list], None]] = []
+        #: The attribute of an item that is its id: from the channel's `Identity`, where it has one.
+        self.id_field = "id"
+        #: Whether the channel declares an `Identity`. Its ids are keys that records share, so an item
+        #: added to an area takes the place of the one there with its id.
+        self.keyed = False
         # From `Stage(owner=..., admin=...)`
         self.owner_key: str | None = None
         self.admin: dict[str, Any] = {}
@@ -277,6 +292,13 @@ class _StageManager:
             if previous is None:
                 events.append((StagingAction.CREATED, sid, []))
                 previous = []
+            if self.keyed:
+                # An area holds one item for each id, so one that took the place of another with its id is a removal and an addition.
+                was = {getattr(item, self.id_field): item for item in previous}
+                now = {getattr(item, self.id_field): item for item in items}
+                events.extend((StagingAction.REMOVED, sid, [item]) for id, item in was.items() if now.get(id) is not item)
+                events.extend((StagingAction.ADDED, sid, [item]) for id, item in now.items() if was.get(id) is not item)
+                continue
             previous_ids = {item.id for item in previous}
             current_ids = {item.id for item in items}
             events.extend((StagingAction.ADDED, sid, [item]) for item in items if item.id not in previous_ids)
@@ -300,13 +322,12 @@ class _StageManager:
         with self._lock:
             return list(self._areas.keys())
 
-    @staticmethod
-    def _validate_identity(struct: object | None) -> None:
+    def _validate_identity(self, struct: object | None) -> None:
         if struct is None:
             return
-        identity = getattr(struct, "id", None)
+        identity = getattr(struct, self.id_field, None)
         if identity is None:
-            raise ValueError("Staged items must have a non-null id")
+            raise ValueError(f"Staged items must have a non-null {self.id_field}")
         try:
             hash(identity)
         except TypeError:
@@ -465,38 +486,43 @@ class _StageManager:
                 if staging_ids is not None:
                     raise ValueError("Each record staged on this channel gets its own area")
                 area = areas.new()
-                area.add(struct, principal)
+                area.add(struct, principal, self.id_field if self.keyed else None)
                 return [area.id]
 
             if staging_ids is None:
                 # struct, None: if staging exists, add to latest; else create new
                 if areas:
                     latest_id = list(areas.keys())[-1]
-                    areas[latest_id].add(struct, principal)
+                    areas[latest_id].add(struct, principal, self.id_field if self.keyed else None)
                     return [latest_id]
                 else:
                     area = areas.new()
-                    area.add(struct, principal)
+                    area.add(struct, principal, self.id_field if self.keyed else None)
                     return [area.id]
 
             if len(staging_ids) == 0:
                 # struct, []: add to all existing, or create new if none
+                if areas and self.keyed:
+                    # Each area holds one item for an id: it takes the place of the one there, or is added.
+                    for area in areas.values():
+                        area.add(struct, principal, self.id_field)
+                    return list(areas.keys())
                 if areas:
                     affected = []
                     for sid, area in areas.items():
                         # Add only if not already present
-                        if not any(item.id == struct.id for item in area.items):
-                            area.add(struct, principal)
+                        if not any(getattr(item, self.id_field) == getattr(struct, self.id_field) for item in area.items):
+                            area.add(struct, principal, self.id_field if self.keyed else None)
                             affected.append(sid)
                     if not affected:
                         # Already in all, create a new one
                         area = areas.new()
-                        area.add(struct, principal)
+                        area.add(struct, principal, self.id_field if self.keyed else None)
                         return [area.id]
                     return affected
                 else:
                     area = areas.new()
-                    area.add(struct, principal)
+                    area.add(struct, principal, self.id_field if self.keyed else None)
                     return [area.id]
 
             # struct, [staging_id, ...]: add to specified stagings
@@ -505,7 +531,7 @@ class _StageManager:
                     raise KeyError(f"Staging ID not found: {sid}")
             affected = []
             for sid in staging_ids:
-                areas[sid].add(struct, principal)
+                areas[sid].add(struct, principal, self.id_field if self.keyed else None)
                 affected.append(sid)
             return affected
 
@@ -548,7 +574,7 @@ class _StageManager:
             if struct is not None and staging_ids is None:
                 # struct, None: remove from latest staging containing it
                 for sid in reversed(list(areas.keys())):
-                    if areas[sid].remove(struct):
+                    if areas[sid].remove(struct, self.id_field):
                         return [sid]
                 return []
 
@@ -556,14 +582,14 @@ class _StageManager:
                 # struct, []: remove from all stagings
                 affected = []
                 for sid, area in areas.items():
-                    if area.remove(struct):
+                    if area.remove(struct, self.id_field):
                         affected.append(sid)
                 return affected
 
             # struct, [staging_id]: remove from specific staging
             affected = []
             for sid in staging_ids:
-                if sid in areas and areas[sid].remove(struct):
+                if sid in areas and areas[sid].remove(struct, self.id_field):
                     affected.append(sid)
             return affected
 

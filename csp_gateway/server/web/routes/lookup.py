@@ -1,4 +1,4 @@
-from typing import Any, get_args, get_origin
+from typing import Annotated, Any, get_args, get_origin
 
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel
@@ -23,21 +23,29 @@ def add_lookup_routes(
     *,
     batch_size: int = 500,
     materialize: bool = True,
+    identified: bool = False,
 ) -> bool:
-    """Mount the lookup routes for `field`, returning False without mounting them if its records cannot be looked up."""
+    """Mount the lookup routes for `field`, returning False without mounting them if its records cannot be looked up.
+
+    `identified` is whether the channel declares an `Identity`, by which its records are registered as they tick.
+    """
     _validate_batch_size(batch_size)
     if model and get_origin(model) is list:
         model = get_args(model)[0]
-    # Only records with the lookup mixin are registered for lookup, so a plain pydantic model has nothing to find
-    if not (isinstance(model, type) and issubclass(model, GatewayLookupMixin)):
+    # The type the records are registered under: `model` itself, less what makes pydantic read it.
+    record_type = get_args(model)[0] if get_origin(model) is Annotated else model
+    # Only records with the lookup mixin register themselves for lookup, so any other needs the channel to say what its id is
+    if not (isinstance(record_type, type) and (identified or issubclass(record_type, GatewayLookupMixin))):
         return False
+    own_lookup = issubclass(record_type, GatewayLookupMixin)
 
     # Get the fully qualified type name for the description
     fq_type_name = get_fully_qualified_type_name(model)
 
     def lookup(id: str, request: Request) -> list[model]:  # type: ignore[misc, valid-type]
         """
-        This endpoint lets you lookup any GatewayStruct by its uniquely generated `id`.
+        This endpoint lets you lookup a record of this channel's type by its `id`: the one generated for a
+        GatewayStruct, or the one the channel's `Identity` declares.
         """
         # Throw 404 if not a supported channel
         if not hasattr(request.app.gateway.channels, field):
@@ -45,8 +53,8 @@ def add_lookup_routes(
         # Records are looked up by type, so one may come from any channel of that type, or from staging
         require(request, "read", ALL_CHANNELS)
 
-        # lookup by id
-        res = model.lookup(id)
+        # lookup by id: a GatewayStruct's own way, or by the type the channel's records are registered under
+        res = model.lookup(id) if own_lookup else global_lookup(id, record_type)
 
         return prepare_response(res, is_list_model=False, batch_size=batch_size, materialize=materialize)
 
@@ -87,8 +95,8 @@ def add_lookup_available_channels(api_router: APIRouter, fields: set[str] | None
     )
     def get_lookup_by_id(id: str, request: Request) -> Any:
         """
-        This endpoint lets you lookup any GatewayStruct by its globally unique `id`.
-        Returns the GatewayStruct instance if found, otherwise returns 404.
+        This endpoint lets you lookup any record by its `id`, whichever channel it belongs to.
+        Returns the record if found, otherwise returns 404.
         """
         # The record could belong to any channel
         require(request, "read", ALL_CHANNELS)

@@ -413,7 +413,8 @@ class DuckDBState:
                 self._obj_store[id] = record
 
                 ids.append(id)
-                docs.append(record.to_json(default))
+                # GatewayStruct has csp's `to_json`; any other pydantic model is dumped as pydantic dumps it, by field name.
+                docs.append(record.to_json(default) if hasattr(record, "to_json") else record.model_dump_json(by_alias=False, fallback=default))
 
             # Hand the batch over as an Arrow table and let DuckDB parse the records across its worker
             # threads. Parsing per row beats parsing one concatenated blob, and the record JSON goes

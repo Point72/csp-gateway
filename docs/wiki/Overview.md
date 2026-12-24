@@ -144,9 +144,46 @@ Any `GatewayModule` (and its underlying `csp` nodes or graphs) can access this d
 
 > [!NOTE]
 >
-> The REST API, websockets, and staging serve channels of `GatewayStruct` and of plain Pydantic `BaseModel` types.
-> Only `GatewayStruct` records can be looked up by `id` or recorded in JSON snapshots, and Perspective tables need `GatewayStruct` channels, so leave other channels out of their `channel_selection`.
+> A channel's records can be of any of these types, with nothing else to declare: `GatewayStruct`, a plain Pydantic `BaseModel` (a ccflow model included), a dataclass, a `csp.Struct`, or a `msgspec.Struct` where `msgspec` is installed.
+> The REST API, websockets, Kafka, state, and Perspective tables take them all. A type that gives pydantic a schema of its own, with `__get_pydantic_core_schema__` and `__get_pydantic_json_schema__`, is served by the REST API and websockets as well.
+> `GatewayStruct` records are given an `id` and a `timestamp`, can be looked up by `id`, and are recorded in JSON snapshots. For any other record type, the channel says so with a marker: see [Markers](#markers). Perspective tables also take [any type whose columns the channel declares](Modules#changing-a-channels-columns).
 > `GatewayStruct` is a union of [`csp.Struct`](https://github.com/Point72/csp/wiki/csp.Struct-API) and Pydantic `BaseModel`. It provides the performance and `csp` integration benefits of `csp.Struct`, while having the type validation properties of a Pydantic `BaseModel`.
+
+### Markers
+
+A channel says more about itself in its `Annotated` metadata, around the time series. Each marker is read by the parts of the gateway it concerns, and a channel can have several:
+
+```python
+class MyChannels(GatewayChannels):
+    orders: Annotated[ts[Order], State(keyby="order_id"), Identity(id="order_id", timestamp="created"), Snapshot(), Stage()] = None
+```
+
+| Marker                                      | What it does                                                                                                        |
+| ------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| `State(keyby=...)`                          | Keeps the latest record for each key, for the state routes.                                                         |
+| `Stage()`                                   | Lets records be staged before they are released into the channel.                                                   |
+| `Identity(id=..., timestamp=...)`           | Says which fields of a record are its id and its timestamp, for a record type that is not a `GatewayStruct`.        |
+| `Snapshot()`                                | Has the channel recorded in JSON snapshots and replayed from them, for a record type that is not a `GatewayStruct`. |
+| `PerspectiveTransforms`, `EngineTransforms` | [Change what the channel's Perspective tables show](Modules#changing-a-channels-columns).                           |
+
+A marker written inside the time series, as `ts[Annotated[Order, Stage()]]`, is refused when the channels class is defined.
+
+**`Identity`** is what lets the records of a dataclass, plain Pydantic model, `csp.Struct` or `msgspec.Struct` channel be looked up and staged:
+
+- The lookup routes are mounted for the channel. A record is registered as it ticks on the channel, so it can be looked up a moment after the send that carries it returns, and not while it is only staged.
+- A `GatewayStruct`'s id is made for each record. A declared id is a key that records share, such as an order id: the latest record of the channel's type with an id is the one found by it, and a second send of the same id is not refused. A record is found by `/lookup/id/<id>` only where no record of another type has that id already, and a `GatewayStruct` sent with an id that such a record has is refused as one in use.
+- Staging keys the channel's items by the declared id: an item staged with the id of one already in the area takes its place.
+- A replay that gives records new ids and timestamps gives them to the fields the marker declares. A record type that cannot be changed once made, as a frozen dataclass cannot, is refused when such a replay is set up.
+
+The record type has to have the fields the marker says it does, which is checked when the channels class is defined. On a `GatewayStruct` channel the marker only changes which field staging keys by.
+
+**`Snapshot`** has a channel recorded by `ReplayEngineJSON`, `ReplayEngineKafka` and the other modules that record engine cycles. Channels of `GatewayStruct` records are recorded with no marker, and channels of other record types only where they are marked, so adding a marker is the only thing that changes what a gateway records.
+
+- The record type is checked when the channels class is defined: it has to be written as JSON and read back as it was written. A Pydantic model whose field is read by an alias and written by its name, or left out of what is written, is refused, with what to change, as is a type that holds one.
+- A record can still hold a value JSON has no form for, such as an arbitrary object in an `object` field, which is only known when it ticks. That engine cycle is written without that channel and with the others, and the channel is reported in the log once.
+- A record is replayed by validating what was written, as any JSON is read: a record made without validation that holds a value its own type refuses fails the replay, a `__post_init__` runs again, and a dataclass field that is not set when it is made comes back as its default.
+- A file written with a marked channel has that channel in every line, so a gateway whose channels class does not have it cannot read the file. This is the same as for any channel added to or removed from a channels class.
+- Without an `Identity`, a replayed record keeps the id and timestamp it was recorded with, whatever the replay is told to renew.
 
 Recall from above:
 

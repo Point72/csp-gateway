@@ -1,4 +1,5 @@
 import asyncio
+import sys
 import warnings
 from collections import defaultdict, deque
 from contextlib import contextmanager
@@ -7,6 +8,7 @@ from enum import Enum as PyEnum
 from logging import getLogger
 from typing import (
     TYPE_CHECKING,
+    Annotated,
     Any,
     NamedTuple,
     TypeVar,
@@ -27,15 +29,22 @@ from pydantic._internal._model_construction import ModelMetaclass
 
 from csp_gateway.utils import (
     GatewayException,
+    GatewayLookupMixin,
     NoProviderException,
     enum_by_name,
+    forget_type_adapter,
     get_dict_basket_key_type,
     get_dict_basket_value_tstype,
     get_dict_basket_value_type,
+    has_type_adapter,
     is_dict_basket,
     is_gateway_struct_like,
     is_list_basket,
+    json_type,
+    register_lookup,
+    type_adapter_of,
 )
+from csp_gateway.utils.struct.psp_rows import is_row_type, row_fields
 
 from .futures import (
     ConcurrentFutureAdapter,
@@ -44,6 +53,8 @@ from .futures import (
     named_wait_for_next_node,
     named_wait_for_next_node_dict_basket,
 )
+from .identity import Identity
+from .snapshot import Snapshot
 from .stage import Stage, _StageManager, apply_stage_requests, build_staging_node
 from .state import State, _StateManager, build_track_state_node
 
@@ -137,16 +148,13 @@ def _get_ts_pydantic_field_type(outer_type):
         is_list = get_origin(normalized_type) is list
         if is_list:
             ts_type = get_args(normalized_type)[0]
-        # Plain pydantic models are served by the web APIs too; they are only left out of snapshots
-        if not isinstance(ts_type, type) or not issubclass(ts_type, (BaseModel, State)):
-            # if not issubclass(ts_type, csp.Struct):
-            #     raise Exception(
-            #         "GatewayChannels instances can only contain timeseries of GatewayStruct, got: {}".format(
-            #             ts_type
-            #         )
-            #     )
+        # Other record types are served by the web APIs too; they are only left out of snapshots
+        if not has_type_adapter(ts_type) and not (isinstance(ts_type, type) and issubclass(ts_type, State)):
             warnings.warn(
-                (f"GatewayChannels received a type other than GatewayStruct, this channel will not be available via web APIs: {ts_type}"),
+                (
+                    "GatewayChannels received a type that is not a pydantic model, dataclass, csp.Struct or msgspec.Struct, "
+                    f"this channel will not be available via web APIs: {ts_type}"
+                ),
                 stacklevel=1,
             )
         if isinstance(ts_type, type) and is_gateway_struct_like(ts_type):
@@ -160,6 +168,153 @@ def _get_ts_pydantic_field_type(outer_type):
                     ts_type | None,
                     None,
                 )
+
+
+def _held_record_types(annotation) -> list[type]:
+    """The record types in an annotation: itself, or those it is an optional, a union or a container of."""
+    if get_origin(annotation) is Annotated:
+        annotation = get_args(annotation)[0]
+    if isinstance(annotation, type):
+        return [annotation] if is_row_type(annotation) else []
+    return [held for arg in get_args(annotation) for held in _held_record_types(arg)]
+
+
+def _not_read_back(record_type: type, within: frozenset = frozenset()) -> str | None:
+    """Why a snapshot of a record type could not be replayed, where that can be told from the type, or None.
+
+    A snapshot is written from a record and read back by validating what was written. This catches the
+    types for which those differ whatever the record holds. It cannot catch a record that holds a value
+    its own type would not accept, as a record made without validation can.
+    """
+    if isinstance(record_type, type) and issubclass(record_type, BaseModel):
+        config = record_type.model_config
+        by_name = config.get("populate_by_name") or config.get("validate_by_name")
+        for field_name, info in record_type.model_fields.items():
+            if info.exclude:
+                return f"its field {field_name!r} is left out of what is written"
+            written_as = (info.serialization_alias or info.alias or field_name) if config.get("serialize_by_alias", False) else field_name
+            read_as = set()
+            if info.validation_alias is None and info.alias is None:
+                read_as.add(field_name)
+            else:
+                if by_name:
+                    read_as.add(field_name)
+                alias = info.validation_alias if info.validation_alias is not None else info.alias
+                # Any other alias, a choice of several or a path into the data, is not one name to compare with.
+                if isinstance(alias, str) and config.get("validate_by_alias", True):
+                    read_as.add(alias)
+            if written_as not in read_as:
+                return f"its field {field_name!r} is written as {written_as!r} and read as {sorted(read_as) or 'none'}: set populate_by_name=True on the model"
+        if record_type.model_computed_fields and config.get("extra") == "forbid":
+            return f"its computed fields {sorted(record_type.model_computed_fields)} are written, and it forbids fields it does not have"
+    # The record types it holds are written inside it, and read back the same way.
+    for annotation in (row_fields(record_type) or {}).values():
+        for held in _held_record_types(annotation):
+            if held not in within and (reason := _not_read_back(held, within | {record_type})) is not None:
+                return f"it holds a {held.__name__}, and {reason}"
+    return None
+
+
+def _marked_snapshot_field_type(name: str, field: str, outer_type):
+    """What a channel marked ``Snapshot()`` is recorded as in a snapshot, as a pydantic field definition.
+
+    For a channel whose records are not `GatewayStruct`, which `_get_ts_pydantic_field_type` leaves out.
+    Raises for one whose records cannot be written as JSON, here and not when the first of them ticks.
+    """
+    if is_dict_basket(outer_type):
+        key_type = enum_by_name(get_args(outer_type)[0])
+        ts_type = get_args(outer_type)[1].typ
+    elif isTsType(outer_type):
+        key_type = None
+        ts_type = outer_type.typ
+    else:
+        raise TypeError(f"{name}.{field} is marked Snapshot() and is not a time series")
+    normalized_type = ContainerTypeNormalizer.normalize_type(ts_type)
+    is_list = get_origin(normalized_type) is list
+    if is_list:
+        ts_type = get_args(normalized_type)[0]
+    if not is_row_type(ts_type):
+        raise TypeError(f"{name}.{field} is marked Snapshot(), and {ts_type!r} is not a pydantic model, dataclass, csp.Struct or msgspec.Struct")
+    try:
+        adapter = type_adapter_of(ts_type)
+    except Exception as error:
+        raise TypeError(f"{name}.{field} is marked Snapshot(), and {ts_type.__name__} cannot be written as JSON: {error}") from error
+    if not getattr(adapter, "pydantic_complete", True):
+        # Not kept: the type is complete once what it refers to is defined, and is then built again.
+        forget_type_adapter(ts_type)
+        raise TypeError(
+            f"{name}.{field} is marked Snapshot(), and {ts_type.__name__} refers to a type that is not defined yet: define it before {name}"
+        )
+    if (reason := _not_read_back(ts_type)) is not None:
+        raise TypeError(f"{name}.{field} is marked Snapshot(), and {ts_type.__name__} would not be read back as it is written: {reason}")
+    value_type = list[json_type(ts_type)] if is_list else json_type(ts_type)
+    return ((value_type if key_type is None else dict[key_type, value_type]) | None, None)
+
+
+def _annotated_within(typ) -> tuple | None:
+    """The metadata of the first ``Annotated`` in `typ` or its arguments, if there is one."""
+    if get_origin(typ) is Annotated:
+        return get_args(typ)[1:]
+    for arg in get_args(typ):
+        found = _annotated_within(arg)
+        if found is not None:
+            return found
+    return None
+
+
+def _reject_annotated_ts_types(name: str, field: str, annotation) -> None:
+    """Raise for a channel declared ``ts[Annotated[T, marker]]``: markers go around the ``ts``, as ``Annotated[ts[T], marker]``.
+
+    csp takes no ``Annotated`` type for a time series, and says so without naming the channel.
+    """
+    if isTsType(annotation):
+        metadata = _annotated_within(annotation.typ)
+        if metadata is not None:
+            markers = ", ".join(map(repr, metadata))
+            raise TypeError(
+                f"{name}.{field} is declared with Annotated inside ts[...], which csp does not accept. "
+                f"Put the markers around the time series instead: Annotated[ts[...], {markers}]"
+            )
+    else:
+        for arg in get_args(annotation)[:1] if get_origin(annotation) is Annotated else get_args(annotation):
+            _reject_annotated_ts_types(name, field, arg)
+
+
+def _declared_annotations(namespace: dict) -> dict:
+    """The annotations of a class body, from the namespace its metaclass is given, with those written as text evaluated.
+
+    An annotation that cannot be evaluated yet is left out: pydantic resolves it later, and reports it if it cannot.
+    """
+    annotations = namespace.get("__annotations__")
+    if annotations is None:
+        # From Python 3.14 a class body's annotations are evaluated when asked for, by this function.
+        annotate = namespace.get("__annotate_func__")
+        if annotate is None:
+            return {}
+        import annotationlib
+
+        try:
+            annotations = annotationlib.call_annotate_function(annotate, annotationlib.Format.FORWARDREF)
+        except TypeError as error:
+            # csp refuses `ts[Annotated[...]]` as the annotation is evaluated, before the channel it is on is known.
+            if "Argument to ts must" not in str(error):
+                raise
+            raise TypeError(
+                f"{namespace.get('__qualname__', 'A channels class')} declares a channel with Annotated inside ts[...], which csp "
+                f"does not accept. Put the markers around the time series instead, as Annotated[ts[...], marker]: {error}"
+            ) from error
+    module = sys.modules.get(namespace.get("__module__"))
+    scope = {**(vars(module) if module is not None else {}), **namespace}
+    out = {}
+    for field, annotation in annotations.items():
+        if isinstance(annotation, str):
+            try:
+                # An annotation of the class being defined, evaluated as typing.get_type_hints would.
+                annotation = eval(annotation, scope)
+            except Exception:  # noqa: BLE001, S112 -- any failure means the annotation is not ready to be read, which is pydantic's to report
+                continue
+        out[field] = annotation
+    return out
 
 
 def _remove_field_attributes(cls, processed_classes: set[type[BaseModel]]) -> None:
@@ -182,6 +337,15 @@ def _add_field_attributes(cls):
             setattr(cls, field_name, field_name)
 
 
+@csp.node
+def _register_for_lookup(records: ts[object], identity: Identity):
+    if csp.ticked(records):
+        for record in records if isinstance(records, list) else (records,):
+            id = identity.id_of(record)
+            if id is not None:
+                register_lookup(record, id)
+
+
 class ChannelsMetaclass(ModelMetaclass):
     def __new__(mcs: Any, name: Any, bases: Any, namespace: Any, **kwargs: Any) -> Any:
         # pydantic 2 does not like when class level attributes shadow fields. It will use the class level attribute
@@ -189,6 +353,9 @@ class ChannelsMetaclass(ModelMetaclass):
         modified_bases = set()
         for base in bases:
             _remove_field_attributes(base, modified_bases)
+
+        for field, annotation in _declared_annotations(namespace).items():
+            _reject_annotated_ts_types(name, field, annotation)
 
         cls = super().__new__(mcs, name, bases, namespace, **kwargs)
         for base in modified_bases:
@@ -199,15 +366,19 @@ class ChannelsMetaclass(ModelMetaclass):
         declared_states: dict[str, _StateSpec] = {}
         declared_stages: list[str] = []
         stage_options: dict[str, Stage] = {}
+        marked_snapshots: set[str] = set()
         for field_name, field_type in cls.model_fields.items():
             # Validate that timeseries types contain structs or list of structs
             outer_type = field_type.annotation
             ts_pydantic_field_type = _get_ts_pydantic_field_type(outer_type)
+            if ts_pydantic_field_type is None and cls.markers(field_name, Snapshot):
+                ts_pydantic_field_type = _marked_snapshot_field_type(name, field_name, outer_type)
+                marked_snapshots.add(field_name)
             if ts_pydantic_field_type is not None:
                 ts_pydantic_field_types[field_name] = ts_pydantic_field_type
 
-            # Collect State(...) annotation markers from Annotated metadata.
-            for meta in getattr(field_type, "metadata", ()):  # pydantic 2 FieldInfo.metadata
+            # Collect State(...) and Stage(...) markers from the channel's Annotated metadata.
+            for meta in cls.markers(field_name, (State, Stage)):
                 if isinstance(meta, State):
                     alias = meta._meta_alias or field_name
                     if alias in declared_states:
@@ -226,6 +397,28 @@ class ChannelsMetaclass(ModelMetaclass):
         cls._declared_states = declared_states
         cls._declared_stages = declared_stages
         cls._declared_stage_options = stage_options
+        cls._marked_snapshots = frozenset(marked_snapshots)
+        cls._declared_identities = {}
+        for field_name, field_info in cls.model_fields.items():
+            for meta in field_info.metadata:
+                if any(meta is marker for marker in (Snapshot, Identity, Stage, State)):
+                    raise TypeError(f"{name}.{field_name} is annotated with the class {meta.__name__}, and takes one made from it: {meta.__name__}()")
+            identities = cls.markers(field_name, Identity)
+            if len(identities) > 1:
+                raise ValueError(f"{name}.{field_name} declares {len(identities)} Identity markers, and a channel takes one")
+            if identities:
+                outer_type = cls.model_fields[field_name].annotation
+                element_type = get_dict_basket_value_type(outer_type) if is_dict_basket(outer_type) else getattr(outer_type, "typ", None)
+                if get_origin(element_type) is list:
+                    element_type = get_args(element_type)[0]
+                held = _held_record_types(element_type)
+                try:
+                    identities[0].check(f"{name}.{field_name}", held[0] if len(held) == 1 else element_type)
+                except TypeError as error:
+                    if str(error).startswith(f"{name}.{field_name}"):
+                        raise
+                    raise TypeError(f"{name}.{field_name} declares {identities[0]!r}: {error}") from error
+                cls._declared_identities[field_name] = identities[0]
 
         ts_pydantic_field_types[_CSP_ENGINE_CYCLE_TIMESTAMP_FIELD] = (datetime | None, None)
         dynamic_pydantic_model = create_model("_snapshot_model", __base__=_SnapshotModelBaseClass, **ts_pydantic_field_types)
@@ -256,6 +449,12 @@ class Channels(BaseModel, metaclass=ChannelsMetaclass):
     # Populated by ChannelsMetaclass from Annotated[ts[X], Stage()] markers.
     _declared_stages: list[str] = []
     _declared_stage_options: dict[str, Stage] = {}
+
+    # Populated by ChannelsMetaclass: the channels recorded in snapshots because they are marked Snapshot().
+    _marked_snapshots: frozenset[str] = frozenset()
+
+    # Populated by ChannelsMetaclass from Annotated[ts[X], Identity(...)] markers.
+    _declared_identities: dict[str, Identity] = {}
 
     model_config = {"arbitrary_types_allowed": True}  # (for FeedbackOutputDef)
 
@@ -442,6 +641,8 @@ class Channels(BaseModel, metaclass=ChannelsMetaclass):
             self._wire_declared_states()
             # Auto-wire staging declared via annotations.
             self._wire_declared_stages()
+            # Register the records of channels with an Identity for lookup.
+            self._wire_declared_identities()
 
             # first ensure everything is provided
             for (
@@ -561,6 +762,33 @@ class Channels(BaseModel, metaclass=ChannelsMetaclass):
                 edge = self.get_channel(spec.source_field)
             self._wire_state_edge(alias, edge, spec.keyby, spec.indexer)
 
+    def _wire_declared_identities(self) -> None:
+        """Register for lookup the records that tick on channels declared via Annotated[ts[X], Identity(...)].
+
+        Not those of a type that registers its own records when they are made, as `GatewayStruct` does.
+        """
+        for field_name, identity in self.__class__._declared_identities.items():
+            if not self._delayed_edge_providers.get(field_name) or self._identity_type(field_name) is None:
+                continue
+            edge = self.get_channel(field_name)
+            for one in edge.values() if isinstance(edge, dict) else [edge]:
+                _register_for_lookup(one, identity)
+
+    def _identity_type(self, field: str) -> type | None:
+        """The type of the records of a channel with an Identity, or None where they register themselves for lookup."""
+        tstype = self.get_outer_type(field)
+        element_type = get_dict_basket_value_type(tstype) if is_dict_basket(tstype) else tstype.typ if isTsType(tstype) else None
+        if get_origin(element_type) is list:
+            element_type = get_args(element_type)[0]
+        if not isinstance(element_type, type) or issubclass(element_type, GatewayLookupMixin):
+            return None
+        return element_type
+
+    @classmethod
+    def identity_of(cls, field: str) -> Identity | None:
+        """The Identity a channel declares for its records, if any."""
+        return cls._declared_identities.get(field)
+
     def _wire_declared_stages(self) -> None:
         """Auto-wire staging for channels declared via Annotated[ts[X], Stage()]."""
         for field_name in self.__class__._declared_stages:
@@ -591,6 +819,8 @@ class Channels(BaseModel, metaclass=ChannelsMetaclass):
             options = self.__class__._declared_stage_options.get(field_name)
             if options is not None:
                 stage.owner_key, stage.admin, stage.area_per_item = options.owner, options.admin, options.area_per_item
+            if (identity := self.identity_of(field_name)) is not None:
+                stage.id_field, stage.keyed = identity.id, True
             self._stages[field_name] = stage
             self._stage_triggers[field_name] = push_adapter
             self._stage_events[field_name] = event_adapter
@@ -1287,6 +1517,8 @@ class Channels(BaseModel, metaclass=ChannelsMetaclass):
 
         stage, push_adapter, event_adapter = build_staging_node(element_type, field, batched=batched)
         stage.owner_key, stage.admin, stage.area_per_item = owner, admin or {}, area_per_item
+        if (identity := self.identity_of(field)) is not None:
+            stage.id_field, stage.keyed = identity.id, True
         self._stages[field] = stage
         self._stage_triggers[field] = push_adapter
         self._stage_events[field] = event_adapter
@@ -1359,6 +1591,12 @@ class Channels(BaseModel, metaclass=ChannelsMetaclass):
         if field not in self._stages:
             raise NoProviderException(f"No staging enabled for channel: {field}")
         return self._stages[field].stage_add(struct, staging_ids, owner, principal)
+
+    def stage_check(self, field: str, struct: Any) -> None:
+        """Raise ``ValueError`` for a struct that cannot be staged on a channel, as it has no id."""
+        if field not in self._stages:
+            raise NoProviderException(f"No staging enabled for channel: {field}")
+        self._stages[field]._validate_identity(struct)
 
     def stage_remove(
         self,
@@ -1466,6 +1704,12 @@ class Channels(BaseModel, metaclass=ChannelsMetaclass):
 
     def override(self, field: str, value: Any) -> None:
         raise NotImplementedError()
+
+    @classmethod
+    def markers(cls, field: str, kind: type | tuple[type, ...]) -> list:
+        """The markers of type `kind` in a channel's ``Annotated`` metadata, in the order declared."""
+        info = cls.model_fields.get(field)
+        return [meta for meta in info.metadata if isinstance(meta, kind)] if info is not None else []
 
     @classmethod
     def fields(cls) -> list[str]:
