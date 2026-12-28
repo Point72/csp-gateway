@@ -22,11 +22,13 @@ concurrency:
 
 permissions:
   contents: read
-  checks: write
-  pull-requests: write
 
 jobs:
   build:
+    permissions:
+      contents: read
+      checks: write
+      pull-requests: write
     name: build (${{ matrix.platform.name }}-${{ matrix.python.version }})
     runs-on: ${{ matrix.platform.os }}
     timeout-minutes: 45
@@ -200,6 +202,10 @@ jobs:
           path: ${{ matrix.dist_path }}
 
   test:
+    permissions:
+      contents: read
+      checks: write
+      pull-requests: write
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     needs: build
