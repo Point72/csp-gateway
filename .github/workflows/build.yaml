@@ -86,12 +86,12 @@ jobs:
           persist-credentials: false
 
       - name: Setup Python
-        uses: actions-ext/python/setup@d8fa97566b70553350d6745e8b0a62db2e3c9cae
+        uses: actions-ext/python/setup@4a303a634e964a99feaca37806f9eac152ebcfaf
         with:
           version: ${{ matrix.python.version }}
 
       - name: Setup Rust
-        uses: actions-ext/rust/setup@af6343171cd1a86c4183da96de7eb96e15599662
+        uses: actions-ext/rust/setup@fa33eede545587d3aaf9b68e82676abdea64dcde
 
       - name: Install dependencies
         run: make develop
@@ -133,7 +133,7 @@ jobs:
         if: matrix.platform.name == 'ubuntu-24.04'
 
       - name: Upload coverage
-        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5  # v7.1.1
+        uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32  # v7.2.0
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
         if: matrix.target == 'native'
@@ -184,13 +184,13 @@ jobs:
         if: matrix.platform.name == 'ubuntu-24.04' && matrix.python.primary
 
       - name: Test wheel
-        uses: actions-ext/python/test-wheel@d8fa97566b70553350d6745e8b0a62db2e3c9cae
+        uses: actions-ext/python/test-wheel@4a303a634e964a99feaca37806f9eac152ebcfaf
         with:
           module: csp_gateway
         if: matrix.target == 'native' && runner.os == 'Linux'
 
       - name: Test source distribution
-        uses: actions-ext/python/test-sdist@d8fa97566b70553350d6745e8b0a62db2e3c9cae
+        uses: actions-ext/python/test-sdist@4a303a634e964a99feaca37806f9eac152ebcfaf
         with:
           module: csp_gateway
         if: matrix.platform.name == 'ubuntu-24.04' && matrix.python.primary
@@ -225,7 +225,7 @@ jobs:
           persist-credentials: false
 
       - name: Setup Python
-        uses: actions-ext/python/setup@d8fa97566b70553350d6745e8b0a62db2e3c9cae
+        uses: actions-ext/python/setup@4a303a634e964a99feaca37806f9eac152ebcfaf
         with:
           version: ${{ matrix.python-version }}
 
@@ -257,7 +257,7 @@ jobs:
         if: matrix.os == 'ubuntu-24.04' && matrix.python-version == '3.11'
 
       - name: Upload coverage
-        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32 # v7.2.0
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
         if: matrix.os == 'ubuntu-24.04' && matrix.python-version == '3.11'
@@ -280,7 +280,7 @@ jobs:
           persist-credentials: false
 
       - name: Setup Python
-        uses: actions-ext/python/setup@d8fa97566b70553350d6745e8b0a62db2e3c9cae
+        uses: actions-ext/python/setup@4a303a634e964a99feaca37806f9eac152ebcfaf
         with:
           version: 3.11
 
